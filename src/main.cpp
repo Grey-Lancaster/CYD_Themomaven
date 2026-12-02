@@ -23,11 +23,13 @@
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <MD5Builder.h>
+#include <time.h>
 #include <TFT_eSPI.h>
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
 
-#define FW_VERSION "1.8"
+#define FW_VERSION "1.9"
 #define HOSTNAME "thermomaven"
 static const int W = 320, H = 240;
 
@@ -53,6 +55,14 @@ struct Settings {
   String cookStateEntity = "sensor.kitchen_thermomaven_g1_rmna_cooking_state";
   String grillEntity = "sensor.kitchen_thermomaven_g1_rmna_probe_1_ambient_temperature";
   String remainingEntity = "sensor.kitchen_thermomaven_g1_rmna_remaining_cook_time";
+
+  // Standalone mode: talk to the ThermoMaven cloud account directly, no Home Assistant
+  // needed. "ha" (default) keeps today's behaviour untouched; "standalone" is new and
+  // still a work in progress (see the standalone section below).
+  String tmMode = "ha";
+  String tmEmail = "";
+  String tmPassword = "";
+  String tmRegion = "US";
 };
 Settings cfg;
 
@@ -66,6 +76,10 @@ static void settingsLoad() {
   cfg.cookStateEntity = prefs.getString("cookEnt", cfg.cookStateEntity);
   cfg.grillEntity = prefs.getString("grillEnt", cfg.grillEntity);
   cfg.remainingEntity = prefs.getString("remEnt", cfg.remainingEntity);
+  cfg.tmMode = prefs.getString("tmMode", cfg.tmMode);
+  cfg.tmEmail = prefs.getString("tmEmail", cfg.tmEmail);
+  cfg.tmPassword = prefs.getString("tmPass", cfg.tmPassword);
+  cfg.tmRegion = prefs.getString("tmRegion", cfg.tmRegion);
   prefs.end();
 }
 
@@ -79,6 +93,10 @@ static void settingsSave() {
   prefs.putString("cookEnt", cfg.cookStateEntity);
   prefs.putString("grillEnt", cfg.grillEntity);
   prefs.putString("remEnt", cfg.remainingEntity);
+  prefs.putString("tmMode", cfg.tmMode);
+  prefs.putString("tmEmail", cfg.tmEmail);
+  prefs.putString("tmPass", cfg.tmPassword);
+  prefs.putString("tmRegion", cfg.tmRegion);
   prefs.end();
 }
 
@@ -490,10 +508,13 @@ static void haPoll() {
   xSemaphoreGive(stateMutex);
 }
 
-// Runs on the other core so a slow or hung HA request never blocks touch/display.
+static void tmPoll();  // defined below, in the standalone (ThermoMaven cloud) section
+
+// Runs on the other core so a slow or hung HA/cloud request never blocks touch/display.
 static void haPollTask(void *) {
   for (;;) {
-    haPoll();
+    if (cfg.tmMode == "standalone") tmPoll();
+    else haPoll();
     vTaskDelay(pdMS_TO_TICKS(4000));
   }
 }
@@ -524,6 +545,218 @@ static bool haSetTarget(float newTemp) {
   Serial.printf("HA set_temperature -> %d: %s\n", code, lastSetResp.c_str());
   http.end();
   return code == 200 || code == 201;
+}
+
+// ------------------------------------------------------------------ standalone (ThermoMaven
+// cloud, no Home Assistant) -- WORK IN PROGRESS, see README.
+//
+// Reverse-engineered from djiesr/ThermoMaven-ha (the same integration this project's HA
+// mode depends on): https://github.com/djiesr/ThermoMaven-ha
+//
+// Login and device discovery go over plain REST and are implemented below. Live probe
+// readings and remote target-temperature control only arrive over ThermoMaven's AWS IoT
+// MQTT broker, authenticated with a per-device client certificate that the REST API
+// hands out as a PKCS#12 bundle (fetched, then converted to a PEM cert+key). That
+// MQTT/mTLS layer is NOT implemented yet -- it's a separate, much larger piece of work
+// (mbedTLS PKCS#12 parsing + a TLS-mutual-auth MQTT client), and this file's author
+// can't test any of it without a real ThermoMaven account logged in. Until it lands,
+// standalone mode will log in and find the device, but current/target/cook-state stay
+// blank (same "--" the screen already shows while HA is unreachable).
+#define TM_APP_KEY "bcd4596f1bb8419a92669c8017bf25e8"
+#define TM_APP_ID "ap4060eff28137181bd"
+#define TM_API_US "https://api.iot.thermomaven.com"
+#define TM_API_EU "https://api.iot.thermomaven.de"
+
+struct TmState {
+  bool loggedIn = false;
+  bool haveDevice = false;
+  String token, userId, deviceId, deviceModel;
+};
+static TmState tm;
+static String tmDeviceSn;  // random per-boot, mirrors the HA integration's device_sn
+static String tmLastErr;
+
+static bool tmIsEuropeanRegion(const String &region) {
+  static const char *eu[] = {"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "ES", "FI", "FR", "HU", "IE",
+                             "IS", "IT", "LU", "NL", "NO", "PL", "PT", "RO", "RS", "SE", "SK", "TR", "UK"};
+  for (auto c : eu)
+    if (region.equalsIgnoreCase(c)) return true;
+  return false;
+}
+
+static String tmApiBase() { return tmIsEuropeanRegion(cfg.tmRegion) ? TM_API_EU : TM_API_US; }
+
+// Real wall-clock ms since epoch -- the API appears to check the request timestamp is
+// current, so this needs SNTP time, not just millis() uptime. Returns 0 if not synced yet.
+static bool tmEpochMs(char *out, size_t outLen) {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return false;
+  snprintf(out, outLen, "%llu000", (unsigned long long)now);
+  return true;
+}
+
+static String tmNonce() {
+  String s;
+  for (int i = 0; i < 32; i++) s += "0123456789abcdef"[random(16)];
+  return s;
+}
+
+static String tmMd5(const String &s) {
+  MD5Builder md5;
+  md5.begin();
+  md5.add(s);
+  md5.calculate();
+  return md5.toString();
+}
+
+// Builds the signed x-* headers this API expects (params sorted alphabetically by key,
+// which happens to be the declaration order below) and attaches them to `http`.
+static bool tmAddAuthHeaders(HTTPClient &http, const String &bodyStr) {
+  char ts[24];
+  if (!tmEpochMs(ts, sizeof(ts))) { tmLastErr = "clock not synced yet (NTP)"; return false; }
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String token = tm.token.length() ? tm.token : String("none");
+  String region = cfg.tmRegion;
+  xSemaphoreGive(stateMutex);
+  String nonce = tmNonce();
+  String paramsStr = String("x-appId=") + TM_APP_ID + ";x-appVersion=1804;x-deviceSn=" + tmDeviceSn +
+                      ";x-lang=en_US;x-nonce=" + nonce + ";x-region=" + region + ";x-timestamp=" + ts +
+                      ";x-token=" + token;
+  String sign = tmMd5(String(TM_APP_KEY) + "|" + paramsStr + (bodyStr.length() ? "|" + bodyStr : ""));
+
+  http.addHeader("x-appId", TM_APP_ID);
+  http.addHeader("x-appVersion", "1804");
+  http.addHeader("x-deviceSn", tmDeviceSn);
+  http.addHeader("x-lang", "en_US");
+  http.addHeader("x-nonce", nonce);
+  http.addHeader("x-region", region);
+  http.addHeader("x-timestamp", ts);
+  http.addHeader("x-token", token);
+  http.addHeader("x-sign", sign);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("User-Agent", "okhttp/4.12.0");
+  return true;
+}
+
+static String tmJsonEscape(const String &s) {
+  String out;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') out += '\\';
+    out += c;
+  }
+  return out;
+}
+
+static bool tmLogin() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String email = cfg.tmEmail, password = cfg.tmPassword, region = cfg.tmRegion;
+  xSemaphoreGive(stateMutex);
+  if (email.length() == 0 || password.length() == 0) { tmLastErr = "no ThermoMaven email/password saved"; return false; }
+
+  String body = "{\"accountName\":\"" + tmJsonEscape(email) + "\",\"accountPassword\":\"" + tmMd5(password) +
+                "\",\"deviceInfo\":\"google sdk_gphone_x86_64 11\"}";
+
+  HTTPClient http;
+  if (!http.begin(tmApiBase() + "/app/account/login")) { tmLastErr = "http.begin() failed"; return false; }
+  if (!tmAddAuthHeaders(http, body)) { http.end(); return false; }
+  http.setTimeout(8000);
+  int code = http.POST(body);
+  bool ok = false;
+  if (code == 200) {
+    JsonDocument doc;
+    String resp = http.getString();
+    if (!deserializeJson(doc, resp)) {
+      if (String((const char *)(doc["code"] | "")) == "0") {
+        String token = String((const char *)(doc["data"]["token"] | ""));
+        String userId = String((const char *)(doc["data"]["userId"] | ""));
+        ok = token.length() > 0;
+        xSemaphoreTake(stateMutex, portMAX_DELAY);
+        tm.token = token;
+        tm.userId = userId;
+        tm.loggedIn = ok;
+        xSemaphoreGive(stateMutex);
+        if (!ok) tmLastErr = "login response missing token";
+      } else {
+        tmLastErr = "login rejected: " + resp;
+      }
+    } else {
+      tmLastErr = "bad JSON from login";
+    }
+  } else {
+    tmLastErr = "login HTTP " + String(code) + ": " + (code > 0 ? http.getString() : http.errorToString(code));
+  }
+  http.end();
+  return ok;
+}
+
+// POST with an empty body, like the HA integration's "falsy body" requests -- the
+// signature is computed with no body component, and no bytes are actually sent.
+static bool tmPostEmpty(const String &path, JsonDocument &outDoc) {
+  HTTPClient http;
+  if (!http.begin(tmApiBase() + path)) { tmLastErr = "http.begin() failed"; return false; }
+  if (!tmAddAuthHeaders(http, "")) { http.end(); return false; }
+  http.setTimeout(8000);
+  int code = http.POST((uint8_t *)nullptr, 0);
+  bool ok = false;
+  if (code == 200) {
+    String resp = http.getString();
+    if (!deserializeJson(outDoc, resp) && String((const char *)(outDoc["code"] | "")) == "0") {
+      ok = true;
+    } else {
+      tmLastErr = "unexpected response from " + path + ": " + resp;
+    }
+  } else {
+    tmLastErr = path + " HTTP " + String(code) + ": " + (code > 0 ? http.getString() : http.errorToString(code));
+  }
+  http.end();
+  return ok;
+}
+
+static bool tmFetchDevices() {
+  JsonDocument doc;
+  if (!tmPostEmpty("/app/device/share/my/device/list", doc)) return false;
+  JsonArray devices = doc["data"].as<JsonArray>();
+  if (devices.isNull() || devices.size() == 0) { tmLastErr = "no devices on this ThermoMaven account"; return false; }
+  JsonObject d0 = devices[0];
+  String deviceId = String((const char *)(d0["deviceId"] | ""));
+  String deviceModel = String((const char *)(d0["deviceModel"] | ""));
+  bool haveDevice = deviceId.length() > 0;
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  tm.deviceId = deviceId;
+  tm.deviceModel = deviceModel;
+  tm.haveDevice = haveDevice;
+  xSemaphoreGive(stateMutex);
+  return haveDevice;
+}
+
+// Logs in and finds the device if needed; once both are done, live data needs the
+// MQTT layer described above, so current/target/cook-state are left as-is (NaN/"--")
+// rather than faked -- only the connectivity dot reflects standalone's own state here.
+static void tmPoll() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  bool loggedIn = tm.loggedIn, haveDevice = tm.haveDevice;
+  xSemaphoreGive(stateMutex);
+  bool ok;
+  if (!loggedIn) {
+    ok = tmLogin();
+  } else if (!haveDevice) {
+    ok = tmFetchDevices();
+  } else {
+    ok = true;  // logged in, device known -- just no live data yet (see note above)
+  }
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  cook.haOk = ok;
+  if (ok) cook.lastOkMs = millis();
+  xSemaphoreGive(stateMutex);
+}
+
+static bool tmSetTarget(float newTemp) {
+  (void)newTemp;
+  lastSetCode = 0;
+  lastSetResp = "Standalone target control needs the MQTT layer (not built yet) -- switch "
+                "to Home Assistant mode to set the target for now.";
+  return false;
 }
 
 // ------------------------------------------------------------------ cook screen + keypad
@@ -658,8 +891,8 @@ static void handleKeypadTap(int x, int y) {
         float t = keypadEntry.toFloat();
         t = constrain(t, 32, 212);  // the ThermoMaven server rejects anything above 212.0F
         showMessage("Setting target...", String((int)t) + " F");
-        bool ok = haSetTarget(t);
-        showMessage(ok ? "Target updated" : "Home Assistant rejected it", ok ? "" : "HTTP " + String(lastSetCode), ok ? "" : lastSetResp.substring(0, 60), ok ? C_GOOD : C_BAD);
+        bool ok = (cfg.tmMode == "standalone") ? tmSetTarget(t) : haSetTarget(t);
+        showMessage(ok ? "Target updated" : "Could not set target", ok ? "" : (lastSetCode ? "HTTP " + String(lastSetCode) : String("")), ok ? "" : lastSetResp.substring(0, 60), ok ? C_GOOD : C_BAD);
         delay(ok ? 900 : 2200);
       }
       closeKeypad();
@@ -757,6 +990,10 @@ static void handleRoot() {
   html += "Firmware v" FW_VERSION "</div>";
 
   html += "<form method='POST' action='/settings'>";
+  html += "<label>Data source</label><select name='mode'>"
+          "<option value='ha'" + String(cfg.tmMode == "ha" ? " selected" : "") + ">Home Assistant</option>"
+          "<option value='standalone'" + String(cfg.tmMode == "standalone" ? " selected" : "") +
+          ">Standalone (ThermoMaven cloud, work in progress)</option></select>";
   html += "<label>Home Assistant base URL</label><input type='text' name='haUrl' value='" + htmlEscape(cfg.haUrl) + "'>";
   html += "<label>Long-lived access token (leave blank to keep the current one)</label>"
           "<input type='password' name='haTok' placeholder='" + String(cfg.haToken.length() ? "(unchanged)" : "paste a token") + "'>";
@@ -764,6 +1001,11 @@ static void handleRoot() {
   html += "<label>Cooking-state sensor entity id (optional)</label><input type='text' name='cookEnt' value='" + htmlEscape(cfg.cookStateEntity) + "'>";
   html += "<label>Grill temp sensor entity id (optional)</label><input type='text' name='grillEnt' value='" + htmlEscape(cfg.grillEntity) + "'>";
   html += "<label>Remaining cook time sensor entity id, in seconds (optional)</label><input type='text' name='remEnt' value='" + htmlEscape(cfg.remainingEntity) + "'>";
+  html += "<label>ThermoMaven account email (standalone mode, work in progress)</label>"
+          "<input type='text' name='tmEmail' value='" + htmlEscape(cfg.tmEmail) + "'>";
+  html += "<label>ThermoMaven account password (leave blank to keep the current one)</label>"
+          "<input type='password' name='tmPass' placeholder='" + String(cfg.tmPassword.length() ? "(unchanged)" : "") + "'>";
+  html += "<label>ThermoMaven account region (e.g. US, UK, DE)</label><input type='text' name='tmRegion' value='" + htmlEscape(cfg.tmRegion) + "'>";
   html += "<div class='row'><input type='checkbox' name='flip' id='flip'" + String(cfg.flipped ? " checked" : "") + "><label for='flip' style='margin:0'>Rotate screen 180&deg;</label></div>";
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
   html += "<input type='submit' value='Save'></form>";
@@ -772,6 +1014,7 @@ static void handleRoot() {
           "<button type='submit'>Recalibrate touch</button></form>";
   html += "<p><a href='/update'>Firmware update (OTA)</a> &middot; <a href='/share'>Share screen (social media)</a> "
           "&middot; <a href='/screen.bmp'>Raw screen mirror</a></p>";
+  html += "<p><a href='/debug/tmlogin'>Test ThermoMaven cloud login</a> (standalone mode)</p>";
   html += "</main></body></html>";
   web.send(200, "text/html", html);
 }
@@ -784,6 +1027,14 @@ static void handleSettingsPost() {
   if (web.hasArg("cookEnt")) cfg.cookStateEntity = web.arg("cookEnt");
   if (web.hasArg("grillEnt")) cfg.grillEntity = web.arg("grillEnt");
   if (web.hasArg("remEnt")) cfg.remainingEntity = web.arg("remEnt");
+  if (web.hasArg("mode")) {
+    String newMode = web.arg("mode");
+    if (newMode != cfg.tmMode) tm = TmState();  // mode switch -- force a fresh login next poll
+    cfg.tmMode = newMode;
+  }
+  if (web.hasArg("tmEmail")) cfg.tmEmail = web.arg("tmEmail");
+  if (web.hasArg("tmPass") && web.arg("tmPass").length()) cfg.tmPassword = web.arg("tmPass");
+  if (web.hasArg("tmRegion")) cfg.tmRegion = web.arg("tmRegion");
   cfg.flipped = web.hasArg("flip");
   cfg.invertColors = web.hasArg("inv");
   xSemaphoreGive(stateMutex);
@@ -813,6 +1064,31 @@ static void handleDebugSetTemp() {
   String out = "ok=" + String(ok ? "1" : "0") + "\ncode=" + String(lastSetCode) + "\nresp=" + lastSetResp +
                "\nurl=" + cfg.haUrl + "/api/services/climate/set_temperature" +
                "\nentity=" + cfg.climateEntity + "\ntoken_len=" + String(cfg.haToken.length());
+  web.send(200, "text/plain", out);
+}
+
+// Diagnostic for standalone mode: forces a fresh login + device lookup against the
+// ThermoMaven cloud right now, and reports exactly what happened. Lets the account
+// setup be checked from curl/a browser without waiting for the next poll cycle.
+static void handleDebugTmLogin() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  tm = TmState();  // force a clean login, not "already logged in from last time"
+  xSemaphoreGive(stateMutex);
+  tmLastErr = "";
+  bool loginOk = tmLogin();
+  bool devOk = loginOk && tmFetchDevices();
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String deviceId = tm.deviceId, deviceModel = tm.deviceModel;
+  String region = cfg.tmRegion, mode = cfg.tmMode;
+  bool emailSet = cfg.tmEmail.length(), passSet = cfg.tmPassword.length();
+  xSemaphoreGive(stateMutex);
+  String out = "mode=" + mode + "\nregion=" + region + " (" + tmApiBase() + ")" +
+               "\nemail_set=" + String(emailSet ? "yes" : "no") +
+               "\npassword_set=" + String(passSet ? "yes" : "no") +
+               "\nlogin_ok=" + String(loginOk ? "1" : "0") +
+               "\ndevice_found=" + String(devOk ? "1" : "0") +
+               "\ndevice_id=" + deviceId + "\ndevice_model=" + deviceModel +
+               "\nlast_error=" + tmLastErr;
   web.send(200, "text/plain", out);
 }
 
@@ -894,6 +1170,7 @@ static void startServices() {
   web.on("/settings", HTTP_POST, handleSettingsPost);
   web.on("/recalibrate", HTTP_POST, handleRecalibrate);
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);
+  web.on("/debug/tmlogin", HTTP_GET, handleDebugTmLogin);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
   web.on("/share", HTTP_GET, handleShare);
   ElegantOTA.begin(&web);
@@ -911,6 +1188,7 @@ static void startServices() {
 void setup() {
   Serial.begin(115200);
   stateMutex = xSemaphoreCreateMutex();
+  for (int i = 0; i < 16; i++) tmDeviceSn += "0123456789abcdef"[random(16)];
   tft.init();
   settingsLoad();
   applyRotation();
@@ -949,6 +1227,7 @@ void setup() {
   TouchWifiProvisioner::begin(lv_scr_act(), HOSTNAME, [](const String &ip) {
     wifiUp = true;
     pickerOpen = false;
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");  // standalone mode's request signing needs real wall-clock time
     if (!servicesUp) startServices();
     static bool pollTaskStarted = false;
     if (!pollTaskStarted) {

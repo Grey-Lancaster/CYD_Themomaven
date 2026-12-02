@@ -4,10 +4,12 @@ A desk display for a [ThermoMaven](https://www.thermomaven.com/) G1 meat thermom
 ~$15 ESP32 "Cheap Yellow Display" (CYD) board: current probe temperature, target
 temperature and cooking state, with a tap on the target to change it.
 
-This build talks to **Home Assistant** (via the fixed
-[ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha) integration) over its local
-REST API. A standalone build that talks to the ThermoMaven cloud directly, with no Home
-Assistant required, is planned next.
+It has two data-source modes, picked on the settings page:
+- **Home Assistant** (the default) -- talks to HA's local REST API, via the fixed
+  [ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha) integration.
+- **Standalone** (work in progress) -- talks to the ThermoMaven cloud account directly,
+  no Home Assistant required. See [Standalone mode](#standalone-mode-work-in-progress)
+  below for what currently works.
 
 ## Setup
 
@@ -45,6 +47,26 @@ A board already running one of this user's other CYD firmwares (CYD-OBD2,
 CYD-PhotoFrame) can take this firmware from its own `/update` page instead -- it shares
 the same OTA partition layout, so WiFi and touch calibration carry over without a USB
 reflash.
+
+## Standalone mode (work in progress)
+
+Reverse-engineered from [djiesr/ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha),
+the same integration Home Assistant mode depends on. Switch **Data source** to
+**Standalone** on the settings page and fill in your ThermoMaven account email,
+password, and region (US, UK, DE, etc.).
+
+What works today:
+- Login and device discovery over ThermoMaven's plain REST API.
+- `/debug/tmlogin` forces a fresh login + device lookup and reports exactly what
+  happened (useful for checking your account credentials are right).
+
+What doesn't work yet: **live probe readings and remote target-temperature control**.
+Those only arrive over ThermoMaven's AWS IoT MQTT broker, authenticated with a
+per-device client certificate the REST API hands out as a PKCS#12 bundle (fetched, then
+converted to a PEM cert+key). That MQTT/mutual-TLS layer is a separate, much bigger
+piece of work and isn't built yet -- until it is, standalone mode will log in and find
+your device, but the display stays at "--" / "NO COOK DATA". Home Assistant mode is
+unaffected either way and remains the default.
 
 ## Pins / board
 

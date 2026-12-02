@@ -59,14 +59,32 @@ What works today:
 - Login and device discovery over ThermoMaven's plain REST API.
 - `/debug/tmlogin` forces a fresh login + device lookup and reports exactly what
   happened (useful for checking your account credentials are right).
+- A live MQTT connection to ThermoMaven's AWS IoT broker, with a one-time setup step:
+  the broker wants a per-account client certificate, issued as a PKCS#12 bundle
+  encrypted with a legacy scheme (RC2-40-CBC + indefinite-length BER) the ESP32's
+  mbedTLS build can't parse. Extract it to plain PEM once with `openssl` (the
+  certificate itself is valid for years, so this shouldn't need redoing often) and
+  paste the cert and key into the two text boxes on the settings page:
+  ```
+  openssl pkcs12 -legacy -in cert.p12 -passin pass:<p12Password> -clcerts -nokeys | \
+    sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p'
+  openssl pkcs12 -legacy -in cert.p12 -passin pass:<p12Password> -nocerts -nodes | \
+    sed -n '/-----BEGIN PRIVATE KEY-----/,/-----END PRIVATE KEY-----/p'
+  ```
+  (`/debug/tmcert`, once logged in, returns the `p12Url` and `p12Password` to fetch the
+  bundle with.) With that done, live current/grill/target/cooking-state data flows in
+  over MQTT right after a fresh boot.
 
-What doesn't work yet: **live probe readings and remote target-temperature control**.
-Those only arrive over ThermoMaven's AWS IoT MQTT broker, authenticated with a
-per-device client certificate the REST API hands out as a PKCS#12 bundle (fetched, then
-converted to a PEM cert+key). That MQTT/mutual-TLS layer is a separate, much bigger
-piece of work and isn't built yet -- until it is, standalone mode will log in and find
-your device, but the display stays at "--" / "NO COOK DATA". Home Assistant mode is
-unaffected either way and remains the default.
+What's still unreliable: **reconnecting** after that first MQTT connection drops.
+Rather than a crash, it now hits `RSA - BIGNUM - Memory allocation failed` during the
+handshake's private-key operation -- `free_heap` is consistently healthy (not
+exhausted) when this happens, so it's heap *fragmentation*: a 2048-bit RSA operation
+needs a large contiguous block, and other allocations elsewhere (JSON parsing, web
+requests) apparently prevent one from reliably being available on a later attempt. A
+`.stop()` before reconnecting and backing off between attempts both help some but
+don't eliminate it. Needs either reducing what else is sharing the heap around a
+reconnect, or tuning mbedTLS's RSA workspace -- tracked as a follow-up. Home Assistant
+mode is unaffected either way and remains the default.
 
 ## Pins / board
 

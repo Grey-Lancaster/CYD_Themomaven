@@ -27,7 +27,7 @@
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
 
-#define FW_VERSION "1.7"
+#define FW_VERSION "1.8"
 #define HOSTNAME "thermomaven"
 static const int W = 320, H = 240;
 
@@ -719,16 +719,11 @@ static String htmlEscape(const String &s) {
   return o;
 }
 
-static void handleRoot() {
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  CookStatus snap = cook;
-  xSemaphoreGive(stateMutex);
-  String haState = snap.haOk ? "OK" : "not reachable";
+static String htmlHead(const String &title) {
   String html;
-  html.reserve(4096);
   html += "<!doctype html><html><head><meta charset='utf-8'>"
           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-          "<title>ThermoMaven Display</title><style>"
+          "<title>" + title + "</title><style>"
           "body{font:16px/1.5 system-ui,sans-serif;background:#11151c;color:#e6e9ef;margin:0;padding:16px}"
           "main{max-width:480px;margin:0 auto}"
           "h1{font-size:20px}label{display:block;margin-top:14px;color:#9aa3b2;font-size:13px}"
@@ -739,6 +734,17 @@ static void handleRoot() {
           ".row{display:flex;align-items:center;gap:8px;margin-top:10px}"
           ".card{background:#1a2029;border:1px solid #2c3440;border-radius:8px;padding:14px;margin-top:16px}"
           "a{color:#2aa8ec}</style></head><body><main>";
+  return html;
+}
+
+static void handleRoot() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  CookStatus snap = cook;
+  xSemaphoreGive(stateMutex);
+  String haState = snap.haOk ? "OK" : "not reachable";
+  String html;
+  html.reserve(4096);
+  html += htmlHead("ThermoMaven Display");
   html += "<h1>ThermoMaven Display</h1>";
   html += "<div class='card'>WiFi: " + htmlEscape(WiFi.SSID()) + " (" + WiFi.localIP().toString() + ")<br>";
   html += "Home Assistant: " + haState + "<br>";
@@ -764,7 +770,8 @@ static void handleRoot() {
 
   html += "<form method='POST' action='/recalibrate' onsubmit=\"return confirm('Restart and recalibrate the touch screen now?')\">"
           "<button type='submit'>Recalibrate touch</button></form>";
-  html += "<p><a href='/update'>Firmware update (OTA)</a> &middot; <a href='/screen.bmp'>Screen mirror</a></p>";
+  html += "<p><a href='/update'>Firmware update (OTA)</a> &middot; <a href='/share'>Share screen (social media)</a> "
+          "&middot; <a href='/screen.bmp'>Raw screen mirror</a></p>";
   html += "</main></body></html>";
   web.send(200, "text/html", html);
 }
@@ -807,6 +814,30 @@ static void handleDebugSetTemp() {
                "\nurl=" + cfg.haUrl + "/api/services/climate/set_temperature" +
                "\nentity=" + cfg.climateEntity + "\ntoken_len=" + String(cfg.haToken.length());
   web.send(200, "text/plain", out);
+}
+
+// A friendly page around /screen.bmp: full-size, auto-refreshing, with a caption and a
+// direct "save image" link -- meant for grabbing a quick shot of the cook to post or
+// text to someone, rather than reading raw pixel data.
+static void handleShare() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  CookStatus snap = cook;
+  xSemaphoreGive(stateMutex);
+  String html;
+  html.reserve(2048);
+  html += htmlHead("ThermoMaven - share");
+  html += "<h1>ThermoMaven</h1>";
+  html += "<div class='card' style='padding:0;overflow:hidden'>"
+          "<img id='shot' src='/screen.bmp' style='display:block;width:100%;image-rendering:pixelated' "
+          "onload=\"document.getElementById('ts').textContent=new Date().toLocaleTimeString()\"></div>";
+  html += "<p style='color:#9aa3b2;font-size:13px'>Last updated <span id='ts'>just now</span> &middot; "
+          "Current " + (isnan(snap.current) ? String("--") : String(snap.current, 0)) + "&deg;F, target " +
+          (isnan(snap.target) ? String("--") : String(snap.target, 0)) + "&deg;F</p>";
+  html += "<p><a href='/screen.bmp' download='thermomaven.bmp'>Save image</a> &middot; "
+          "<a href=\"javascript:document.getElementById('shot').src='/screen.bmp?'+Date.now()\">Refresh</a> "
+          "&middot; <a href='/'>Back</a></p>";
+  html += "</main></body></html>";
+  web.send(200, "text/html", html);
 }
 
 // Screen mirror: reads the ILI9341's own GRAM back over the TFT's MISO line (the
@@ -864,6 +895,7 @@ static void startServices() {
   web.on("/recalibrate", HTTP_POST, handleRecalibrate);
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
+  web.on("/share", HTTP_GET, handleShare);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() { showMessage("Updating firmware", "Receiving over WiFi...", "Don't unplug the board."); });
   ElegantOTA.onEnd([](bool ok) {

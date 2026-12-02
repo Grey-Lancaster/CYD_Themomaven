@@ -25,11 +25,14 @@
 #include <ArduinoJson.h>
 #include <MD5Builder.h>
 #include <time.h>
+#include <esp_system.h>
+#include <WiFiClientSecure.h>
+#include <PubSubClient.h>
 #include <TFT_eSPI.h>
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
 
-#define FW_VERSION "1.12"
+#define FW_VERSION "1.22"
 #define HOSTNAME "thermomaven"
 static const int W = 320, H = 240;
 
@@ -395,6 +398,13 @@ CookStatus cook;
 // handling on the main loop -- a tap landing mid-request used to just be dropped.
 static SemaphoreHandle_t stateMutex;
 
+// Separate from stateMutex: guards tmMqtt/tmTlsClient themselves (not just the fields
+// above), since tmSetTarget() publishes from the UI/web thread while tmPoll() drives
+// the same PubSubClient's connect()/loop() from the poll task -- neither is safe to
+// call concurrently from two cores on the same socket. Kept separate from stateMutex
+// so a slower MQTT op (connect() in particular) can't stall quick cfg/cook snapshots.
+static SemaphoreHandle_t tmMqttMutex;
+
 static bool haFetchClimate() {
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   if (cfg.haToken.length() == 0) { xSemaphoreGive(stateMutex); return false; }
@@ -564,28 +574,67 @@ static bool haSetTarget(float newTemp) {
 // Reverse-engineered from djiesr/ThermoMaven-ha (the same integration this project's HA
 // mode depends on): https://github.com/djiesr/ThermoMaven-ha
 //
-// Login and device discovery go over plain REST and are implemented below. Live probe
-// readings and remote target-temperature control only arrive over ThermoMaven's AWS IoT
-// MQTT broker, authenticated with a per-device client certificate that the REST API
-// hands out as a PKCS#12 bundle (fetched, then converted to a PEM cert+key). That
-// MQTT/mTLS layer is NOT implemented yet -- it's a separate, much larger piece of work
-// (mbedTLS PKCS#12 parsing + a TLS-mutual-auth MQTT client), and this file's author
-// can't test any of it without a real ThermoMaven account logged in. Until it lands,
-// standalone mode will log in and find the device, but current/target/cook-state stay
-// blank (same "--" the screen already shows while HA is unreachable).
+// Login and device discovery go over plain REST. Live probe readings and remote
+// target-temperature control arrive over ThermoMaven's AWS IoT MQTT broker, with mutual
+// TLS using a per-account client certificate. ThermoMaven hands that cert out as a
+// PKCS#12 bundle encrypted with a legacy scheme (RC2-40-CBC, indefinite-length BER) that
+// the ESP32's mbedTLS build can't parse -- so instead of a custom ASN.1/RC2
+// implementation, the cert+key are extracted to PEM once (openssl, see README) and
+// pasted into settings; everything else here (REST login/discovery, the MQTT
+// connection, subscribing, and the control-message format) is fully automatic.
 #define TM_APP_KEY "bcd4596f1bb8419a92669c8017bf25e8"
 #define TM_APP_ID "ap4060eff28137181bd"
 #define TM_API_US "https://api.iot.thermomaven.com"
 #define TM_API_EU "https://api.iot.thermomaven.de"
+#define TM_MQTT_BROKER_US "a2ubmaqm3a642j-ats.iot.us-west-2.amazonaws.com"
+#define TM_MQTT_BROKER_EU "a2ubmaqm3a642j-ats.iot.eu-central-1.amazonaws.com"
+#define TM_MQTT_PORT 8883
+
+// Amazon Root CA 1 (https://www.amazontrust.com/repository/AmazonRootCA1.pem) -- public,
+// used to verify the broker's identity. Not secret, unlike the client cert/key below.
+static const char *TM_AWS_ROOT_CA =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIIDQTCCAimgAwIBAgITBmyfz5m/jAo54vB4ikPmljZbyjANBgkqhkiG9w0BAQsF\n"
+    "ADA5MQswCQYDVQQGEwJVUzEPMA0GA1UEChMGQW1hem9uMRkwFwYDVQQDExBBbWF6\n"
+    "b24gUm9vdCBDQSAxMB4XDTE1MDUyNjAwMDAwMFoXDTM4MDExNzAwMDAwMFowOTEL\n"
+    "MAkGA1UEBhMCVVMxDzANBgNVBAoTBkFtYXpvbjEZMBcGA1UEAxMQQW1hem9uIFJv\n"
+    "b3QgQ0EgMTCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBALJ4gHHKeNXj\n"
+    "ca9HgFB0fW7Y14h29Jlo91ghYPl0hAEvrAIthtOgQ3pOsqTQNroBvo3bSMgHFzZM\n"
+    "9O6II8c+6zf1tRn4SWiw3te5djgdYZ6k/oI2peVKVuRF4fn9tBb6dNqcmzU5L/qw\n"
+    "IFAGbHrQgLKm+a/sRxmPUDgH3KKHOVj4utWp+UhnMJbulHheb4mjUcAwhmahRWa6\n"
+    "VOujw5H5SNz/0egwLX0tdHA114gk957EWW67c4cX8jJGKLhD+rcdqsq08p8kDi1L\n"
+    "93FcXmn/6pUCyziKrlA4b9v7LWIbxcceVOF34GfID5yHI9Y/QCB/IIDEgEw+OyQm\n"
+    "jgSubJrIqg0CAwEAAaNCMEAwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC\n"
+    "AYYwHQYDVR0OBBYEFIQYzIU07LwMlJQuCFmcx7IQTgoIMA0GCSqGSIb3DQEBCwUA\n"
+    "A4IBAQCY8jdaQZChGsV2USggNiMOruYou6r4lK5IpDB/G/wkjUu0yKGX9rbxenDI\n"
+    "U5PMCCjjmCXPI6T53iHTfIUJrU6adTrCC2qJeHZERxhlbI1Bjjt/msv0tadQ1wUs\n"
+    "N+gDS63pYaACbvXy8MWy7Vu33PqUXHeeE6V/Uq2V8viTO96LXFvKWlJbYK8U90vv\n"
+    "o/ufQJVtMVT8QtPHRh8jrdkPSHCa2XV4cdFyQzR1bldZwgJcJmApzyMZFo6IQ6XU\n"
+    "5MsI+yMRQ+hDKXJioaldXgjUkK642M4UwtBV8ob2xJNDd2ZhwLnoQdeXeGADbkpy\n"
+    "rqXRfboQnoZsG4q5WTP468SQvvG5\n"
+    "-----END CERTIFICATE-----\n";
 
 struct TmState {
   bool loggedIn = false;
   bool haveDevice = false;
+  bool mqttReady = false;   // subscribed to this device's own topic, ready for status pushes
   String token, userId, deviceId, deviceModel;
+  String mqttClientId, userSubTopic, pubTopic;
 };
 static TmState tm;
 static String tmDeviceSn;  // random per-boot, mirrors the HA integration's device_sn
+static WiFiClientSecure tmTlsClient;
+static PubSubClient tmMqtt(tmTlsClient);
 static String tmLastErr;
+// Breadcrumb for crash diagnosis: updated right before each risky step. RTC_NOINIT_ATTR
+// survives a software reset/panic (though not a power cycle), so whichever step was in
+// progress when the device crashed is still readable via /debug/tmstatus on the very
+// next boot -- tmStageAtBoot below snapshots it before anything overwrites it. Plain
+// char buffers, not String/mutex: deliberately as simple and alloc-free as possible so
+// setting one can never itself be what crashes.
+RTC_NOINIT_ATTR static char tmStage[40];
+static char tmStageAtBoot[40];
+static void tmSetStage(const char *s) { strlcpy(tmStage, s, sizeof(tmStage)); }
 
 static bool tmIsEuropeanRegion(const String &region) {
   static const char *eu[] = {"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "ES", "FI", "FR", "HU", "IE",
@@ -747,7 +796,7 @@ static bool tmFetchDevices() {
 }
 
 // Fetches the MQTT cert-issuance response as raw JSON text, for inspection -- a
-// one-off investigative tool, not yet wired into regular polling. Each call to
+// one-off investigative tool, not wired into regular polling. Each call to
 // /app/mqtt/cert/apply hands out a short-lived cert/password, per the HA integration's
 // source, so there isn't a lasting secret sitting in this response once it's old.
 static bool tmFetchMqttCertRaw(String &rawOut) {
@@ -767,20 +816,192 @@ static bool tmFetchMqttCertRaw(String &rawOut) {
   return ok;
 }
 
-// Logs in and finds the device if needed; once both are done, live data needs the
-// MQTT layer described above, so current/target/cook-state are left as-is (NaN/"--")
-// rather than faked -- only the connectivity dot reflects standalone's own state here.
+// Same endpoint as above, but only to read the pieces regular polling actually needs:
+// the MQTT client ID and the per-user topic to subscribe to first (the cert/key
+// themselves come from settings, not this response -- see the section banner above).
+static bool tmFetchMqttClientInfo() {
+  String raw;
+  if (!tmFetchMqttCertRaw(raw)) return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, raw) || String((const char *)(doc["code"] | "")) != "0") {
+    tmLastErr = "unexpected mqtt cert response: " + raw;
+    return false;
+  }
+  String clientId = doc["data"]["clientId"].as<String>();
+  JsonArray subTopics = doc["data"]["subTopics"].as<JsonArray>();
+  if (clientId.length() == 0 || subTopics.isNull() || subTopics.size() == 0) {
+    tmLastErr = "mqtt cert response missing clientId/subTopics";
+    return false;
+  }
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  tm.mqttClientId = clientId;
+  tm.userSubTopic = subTopics[0].as<String>();
+  xSemaphoreGive(stateMutex);
+  return true;
+}
+
+// PubSubClient callback -- runs on whichever core calls tmMqtt.loop() (the poll task,
+// core 0). Handles the two message types the HA integration's source documents:
+// "user:device:list" (learns this device's own topic to subscribe to) and
+// "*status:report*" (the actual probe data).
+static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int length) {
+  tmSetStage("callback:parse");
+  JsonDocument doc;
+  if (deserializeJson(doc, payload, length)) return;
+  String cmdType = doc["cmdType"].as<String>();
+
+  if (cmdType == "user:device:list") {
+    tmSetStage("callback:deviceList");
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    String wantId = tm.deviceId;
+    xSemaphoreGive(stateMutex);
+    for (JsonObject dev : doc["cmdData"]["devices"].as<JsonArray>()) {
+      if (dev["deviceId"].as<String>() != wantId) continue;
+      JsonArray pubTopics = dev["pubTopics"].as<JsonArray>();
+      JsonArray devSub = dev["subTopics"].as<JsonArray>();
+      String pub = (!pubTopics.isNull() && pubTopics.size()) ? pubTopics[0].as<String>() : String();
+      if (pub.length() == 0 && !devSub.isNull() && devSub.size()) {
+        // Fallback used by the HA integration's source when pubTopics is absent:
+        // the device's own sub topic with "/sub" swapped for "/pub".
+        String sub0 = devSub[0].as<String>();
+        int cut = sub0.lastIndexOf("/sub");
+        if (cut >= 0) pub = sub0.substring(0, cut) + "/pub";
+      }
+      xSemaphoreTake(stateMutex, portMAX_DELAY);
+      if (pub.length()) {
+        tm.pubTopic = pub;
+        tm.mqttReady = true;
+      }
+      xSemaphoreGive(stateMutex);
+      for (JsonVariant t : devSub) tmMqtt.subscribe(t.as<String>().c_str());
+      break;
+    }
+    return;
+  }
+
+  if (cmdType.indexOf("status:report") >= 0) {
+    tmSetStage("callback:statusReport");
+    JsonObject cmdData = doc["cmdData"];
+    if (cmdData["globalStatus"].as<String>() != "online") return;
+    JsonArray probes = cmdData["probes"].as<JsonArray>();
+    if (probes.isNull() || probes.size() == 0) return;
+    JsonObject p0 = probes[0];
+    // All temperatures arrive in tenths of a degree F; a null/missing field means the
+    // probe is docked/charging, same as the "unavailable" cases elsewhere in this file.
+    float current = p0["curTemperature"].isNull() ? NAN : p0["curTemperature"].as<float>() / 10.0f;
+    float grill = p0["curAmbientTemperature"].isNull() ? NAN : p0["curAmbientTemperature"].as<float>() / 10.0f;
+    float target = NAN;
+    JsonArray setParams = p0["setParams"].as<JsonArray>();
+    if (!setParams.isNull() && setParams.size() && !setParams[0]["setTemperature"].isNull())
+      target = setParams[0]["setTemperature"].as<float>() / 10.0f;
+    String cookState = p0["cookingState"].as<String>();
+    float remaining = p0["curRemainedSec"].isNull() ? NAN : p0["curRemainedSec"].as<float>();
+
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    cook.current = current;
+    cook.grill = grill;
+    cook.target = target;
+    cook.cookState = cookState.length() ? cookState : "unknown";
+    cook.remainingSec = remaining;
+    cook.haOk = true;
+    cook.lastOkMs = millis();
+    xSemaphoreGive(stateMutex);
+  }
+}
+
+// Brings the MQTT connection up: TLS identity (once), connect, subscribe to the
+// per-user topic. tmPoll() takes it from here -- nudging the REST API into making the
+// broker push this device's own topic (needed before anything useful arrives) happens
+// there, as a retried step, since that nudge is sometimes lost to a transient hiccup.
+static bool tmMqttConnect() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String region = cfg.tmRegion;
+  String clientId = tm.mqttClientId, userSubTopic = tm.userSubTopic;
+  // Static, not local: WiFiClientSecure::setCertificate()/setPrivateKey() just store the
+  // raw pointer rather than copying the PEM text, so it has to stay alive for as long as
+  // tmTlsClient does -- a local String's buffer would be freed the moment this function
+  // returned, leaving tmTlsClient pointing at freed heap for every later connect().
+  static String tlsCert, tlsKey;
+  if (tlsCert.length() == 0) tlsCert = cfg.tmClientCert;
+  if (tlsKey.length() == 0) tlsKey = cfg.tmClientKey;
+  xSemaphoreGive(stateMutex);
+  if (tlsCert.length() == 0 || tlsKey.length() == 0) { tmLastErr = "no MQTT client cert/key saved"; return false; }
+  if (clientId.length() == 0 || userSubTopic.length() == 0) { tmLastErr = "no MQTT client id/topic yet"; return false; }
+
+  static bool tlsConfigured = false;
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  if (!tlsConfigured) {
+    tmSetStage("mqttConnect:setCACert");
+    tmTlsClient.setCACert(TM_AWS_ROOT_CA);
+    tmSetStage("mqttConnect:setCertificate");
+    tmTlsClient.setCertificate(tlsCert.c_str());
+    tmSetStage("mqttConnect:setPrivateKey");
+    tmTlsClient.setPrivateKey(tlsKey.c_str());
+    tmMqtt.setCallback(tmMqttMessageCallback);
+    tlsConfigured = true;
+  }
+  const char *broker = tmIsEuropeanRegion(region) ? TM_MQTT_BROKER_EU : TM_MQTT_BROKER_US;
+  tmMqtt.setServer(broker, TM_MQTT_PORT);
+  tmSetStage("mqttConnect:connect");
+  bool connected = tmMqtt.connect(clientId.c_str());
+  tmSetStage("mqttConnect:connected");
+  if (connected) tmMqtt.subscribe(userSubTopic.c_str());
+  int mqttState = tmMqtt.state();
+  char tlsErr[128] = {0};
+  tmTlsClient.lastError(tlsErr, sizeof(tlsErr));
+  xSemaphoreGive(tmMqttMutex);
+  if (!connected) {
+    tmLastErr = "MQTT connect failed, state=" + String(mqttState) + ", tls=" + String(tlsErr);
+    return false;
+  }
+  return true;
+}
+
+// Logs in, finds the device, brings MQTT up, then just pumps it -- once mqttReady is
+// set (by tmMqttMessageCallback, after a device-list push arrives), status:report
+// messages update `cook` directly from the callback, same as HA mode's poll does.
 static void tmPoll() {
   xSemaphoreTake(stateMutex, portMAX_DELAY);
-  bool loggedIn = tm.loggedIn, haveDevice = tm.haveDevice;
+  bool loggedIn = tm.loggedIn, haveDevice = tm.haveDevice, mqttReady = tm.mqttReady;
+  String clientId = tm.mqttClientId;
   xSemaphoreGive(stateMutex);
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  bool mqttConnected = tmMqtt.connected();
+  if (mqttConnected) {
+    tmSetStage("poll:mqttLoop");
+    tmMqtt.loop();
+  }
+  xSemaphoreGive(tmMqttMutex);
+
   bool ok;
   if (!loggedIn) {
+    tmSetStage("poll:login");
     ok = tmLogin();
   } else if (!haveDevice) {
+    tmSetStage("poll:fetchDevices");
     ok = tmFetchDevices();
+  } else if (clientId.length() == 0) {
+    tmSetStage("poll:fetchMqttClientInfo");
+    ok = tmFetchMqttClientInfo();
+  } else if (!mqttConnected) {
+    tmSetStage("poll:mqttConnect");
+    ok = tmMqttConnect();
+  } else if (!mqttReady) {
+    // Connected, but no "user:device:list" push seen yet -- nudging the broker via this
+    // REST call is what makes it send one, and it's occasionally lost to a transient
+    // network hiccup, so keep retrying every few seconds rather than asking just once.
+    static uint32_t lastSyncTrigger = 0;
+    if (millis() - lastSyncTrigger > 5000) {
+      lastSyncTrigger = millis();
+      tmSetStage("poll:syncTrigger");
+      ok = tmFetchDevices();
+    } else {
+      tmSetStage("poll:waitingForReady");
+      ok = true;  // waiting on the broker, not actually failing
+    }
   } else {
-    ok = true;  // logged in, device known -- just no live data yet (see note above)
+    tmSetStage("poll:idle");
+    ok = true;
   }
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   cook.haOk = ok;
@@ -789,11 +1010,41 @@ static void tmPoll() {
 }
 
 static bool tmSetTarget(float newTemp) {
-  (void)newTemp;
   lastSetCode = 0;
-  lastSetResp = "Standalone target control needs the MQTT layer (not built yet) -- switch "
-                "to Home Assistant mode to set the target for now.";
-  return false;
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String pubTopic = tm.pubTopic, deviceId = tm.deviceId, deviceModel = tm.deviceModel, userId = tm.userId;
+  bool mqttReady = tm.mqttReady;
+  xSemaphoreGive(stateMutex);
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  bool mqttConnected = tmMqtt.connected();
+  xSemaphoreGive(tmMqttMutex);
+  bool ready = mqttReady && mqttConnected;
+  if (!ready || pubTopic.length() == 0) {
+    lastSetResp = "Not connected to the ThermoMaven cloud yet -- try again in a few seconds.";
+    return false;
+  }
+  JsonDocument doc;
+  JsonObject cmdData = doc["cmdData"].to<JsonObject>();
+  cmdData["probeColor"] = "bright";  // this G1 has a single probe, which is always "bright"
+  cmdData["cookingAction"] = 3;      // 3 = modify settings (vs. 1 = start, 2 = stop)
+  JsonArray setParams = cmdData["setParams"].to<JsonArray>();
+  JsonObject sp0 = setParams.add<JsonObject>();
+  sp0["setTemperature"] = (int)lround(newTemp * 10);  // tenths of a degree F
+  doc["cmdType"] = "WT:probe:control";
+  doc["cmdId"] = tmNonce();
+  doc["deviceId"] = deviceId;
+  doc["deviceType"] = deviceModel;
+  doc["userId"] = userId;
+  doc["appVersion"] = "1804";
+  String payload;
+  serializeJson(doc, payload);
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  bool ok = tmMqtt.publish(pubTopic.c_str(), payload.c_str());
+  int mqttState = tmMqtt.state();
+  xSemaphoreGive(tmMqttMutex);
+  lastSetCode = ok ? 200 : 0;
+  lastSetResp = ok ? "published" : "MQTT publish failed, state=" + String(mqttState);
+  return ok;
 }
 
 // ------------------------------------------------------------------ cook screen + keypad
@@ -1026,7 +1277,7 @@ static void handleRoot() {
   html += (eta.length() ? htmlEscape(eta) : String("Est. done: --")) + "<br>";
   html += "Firmware v" FW_VERSION "</div>";
 
-  html += "<form method='POST' action='/settings'>";
+  html += "<form method='POST' action='/settings'><input type='hidden' name='formSave' value='1'>";
   html += "<label>Data source</label><select name='mode'>"
           "<option value='ha'" + String(cfg.tmMode == "ha" ? " selected" : "") + ">Home Assistant</option>"
           "<option value='standalone'" + String(cfg.tmMode == "standalone" ? " selected" : "") +
@@ -1067,6 +1318,7 @@ static void handleRoot() {
 }
 
 static void handleSettingsPost() {
+  bool modeChanged = false;
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   if (web.hasArg("haUrl")) cfg.haUrl = web.arg("haUrl");
   if (web.hasArg("haTok") && web.arg("haTok").length()) cfg.haToken = web.arg("haTok");
@@ -1076,7 +1328,10 @@ static void handleSettingsPost() {
   if (web.hasArg("remEnt")) cfg.remainingEntity = web.arg("remEnt");
   if (web.hasArg("mode")) {
     String newMode = web.arg("mode");
-    if (newMode != cfg.tmMode) tm = TmState();  // mode switch -- force a fresh login next poll
+    if (newMode != cfg.tmMode) {
+      tm = TmState();  // mode switch -- force a fresh login next poll
+      modeChanged = true;
+    }
     cfg.tmMode = newMode;
   }
   if (web.hasArg("tmEmail")) cfg.tmEmail = web.arg("tmEmail");
@@ -1084,9 +1339,22 @@ static void handleSettingsPost() {
   if (web.hasArg("tmRegion")) cfg.tmRegion = web.arg("tmRegion");
   if (web.hasArg("tmCert") && web.arg("tmCert").length()) cfg.tmClientCert = web.arg("tmCert");
   if (web.hasArg("tmKey") && web.arg("tmKey").length()) cfg.tmClientKey = web.arg("tmKey");
-  cfg.flipped = web.hasArg("flip");
-  cfg.invertColors = web.hasArg("inv");
+  // Only touch these when the real settings form was submitted (it carries this hidden
+  // marker) -- an absent checkbox field is indistinguishable from an unchecked one, so a
+  // one-off POST of just e.g. "mode=standalone" (as used for testing) would otherwise
+  // silently turn flip/invert off every time, which is exactly what happened overnight.
+  if (web.hasArg("formSave")) {
+    cfg.flipped = web.hasArg("flip");
+    cfg.invertColors = web.hasArg("inv");
+  }
   xSemaphoreGive(stateMutex);
+  if (modeChanged) {
+    // Switching modes leaves any open MQTT socket pointed at the wrong (or no longer
+    // polled) backend -- drop it explicitly rather than leaking a connection until reboot.
+    xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+    tmMqtt.disconnect();
+    xSemaphoreGive(tmMqttMutex);
+  }
   settingsSave();
   applyRotation();
   applyInversion();
@@ -1119,24 +1387,78 @@ static void handleDebugSetTemp() {
 // Diagnostic for standalone mode: forces a fresh login + device lookup against the
 // ThermoMaven cloud right now, and reports exactly what happened. Lets the account
 // setup be checked from curl/a browser without waiting for the next poll cycle.
+// Read-only snapshot of standalone mode's live state -- unlike /debug/tmlogin, this
+// doesn't reset or reconnect anything, so it's safe to poll repeatedly while watching
+// the background poll task make progress (or not) on its own.
+static void handleDebugTmStatus() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String deviceId = tm.deviceId, clientId = tm.mqttClientId, subTopic = tm.userSubTopic, pubTopic = tm.pubTopic;
+  bool loggedIn = tm.loggedIn, haveDevice = tm.haveDevice, mqttReady = tm.mqttReady;
+  CookStatus snap = cook;
+  xSemaphoreGive(stateMutex);
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  bool mqttConnected = tmMqtt.connected();
+  int mqttState = tmMqtt.state();
+  xSemaphoreGive(tmMqttMutex);
+  String out = "logged_in=" + String(loggedIn ? "1" : "0") + "\nhave_device=" + String(haveDevice ? "1" : "0") +
+               "\ndevice_id=" + deviceId + "\nmqtt_client_id=" + clientId + "\nmqtt_sub_topic=" + subTopic +
+               "\nmqtt_connected=" + String(mqttConnected ? "1" : "0") + "\nmqtt_state=" + String(mqttState) +
+               "\nmqtt_pub_topic=" + pubTopic + "\nmqtt_ready=" + String(mqttReady ? "1" : "0") +
+               "\ncook_haOk=" + String(snap.haOk ? "1" : "0") + "\ncook_current=" + String(snap.current) +
+               "\ncook_target=" + String(snap.target) + "\ncook_state=" + snap.cookState +
+               "\ncook_last_ok_ms_ago=" + String(millis() - snap.lastOkMs) +
+               "\nfree_heap=" + String(ESP.getFreeHeap()) + "\nuptime_ms=" + String(millis()) +
+               "\nstage_now=" + String(tmStage) + "\nstage_at_last_boot=" + String(tmStageAtBoot) +
+               "\nlast_error=" + tmLastErr;
+  web.send(200, "text/plain", out);
+}
+
 static void handleDebugTmLogin() {
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   tm = TmState();  // force a clean login, not "already logged in from last time"
   xSemaphoreGive(stateMutex);
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  tmMqtt.disconnect();
+  xSemaphoreGive(tmMqttMutex);
   tmLastErr = "";
   bool loginOk = tmLogin();
   bool devOk = loginOk && tmFetchDevices();
+  bool certInfoOk = devOk && tmFetchMqttClientInfo();
+  bool mqttOk = certInfoOk && tmMqttConnect();
+  if (mqttOk) tmFetchDevices();  // nudges the broker into pushing "user:device:list"
+  // Give the broker a moment to deliver that push before reporting mqttReady.
+  for (int i = 0; i < 10 && mqttOk; i++) {
+    xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+    tmMqtt.loop();
+    xSemaphoreGive(tmMqttMutex);
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    bool ready = tm.mqttReady;
+    xSemaphoreGive(stateMutex);
+    if (ready) break;
+    delay(300);
+  }
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   String deviceId = tm.deviceId, deviceModel = tm.deviceModel;
+  String clientId = tm.mqttClientId, subTopic = tm.userSubTopic, pubTopic = tm.pubTopic;
+  bool mqttReady = tm.mqttReady;
   String region = cfg.tmRegion, mode = cfg.tmMode;
   bool emailSet = cfg.tmEmail.length(), passSet = cfg.tmPassword.length();
+  bool certSet = cfg.tmClientCert.length(), keySet = cfg.tmClientKey.length();
   xSemaphoreGive(stateMutex);
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  bool mqttConnected = tmMqtt.connected();
+  xSemaphoreGive(tmMqttMutex);
   String out = "mode=" + mode + "\nregion=" + region + " (" + tmApiBase() + ")" +
                "\nemail_set=" + String(emailSet ? "yes" : "no") +
                "\npassword_set=" + String(passSet ? "yes" : "no") +
+               "\ncert_set=" + String(certSet ? "yes" : "no") + "\nkey_set=" + String(keySet ? "yes" : "no") +
                "\nlogin_ok=" + String(loginOk ? "1" : "0") +
                "\ndevice_found=" + String(devOk ? "1" : "0") +
                "\ndevice_id=" + deviceId + "\ndevice_model=" + deviceModel +
+               "\nmqtt_client_id=" + clientId + "\nmqtt_sub_topic=" + subTopic +
+               "\nmqtt_connected=" + String(mqttConnected ? "1" : "0") +
+               "\nmqtt_pub_topic=" + pubTopic + "\nmqtt_ready=" + String(mqttReady ? "1" : "0") +
+               "\nfree_heap=" + String(ESP.getFreeHeap()) +
                "\nlast_error=" + tmLastErr;
   web.send(200, "text/plain", out);
 }
@@ -1153,6 +1475,24 @@ static void handleDebugTmCert() {
   String raw;
   bool ok = tmFetchMqttCertRaw(raw);
   web.send(200, "text/plain", ok ? raw : ("fetch failed: " + tmLastErr));
+}
+
+// Investigative only: dumps the raw device-list response (probe colors, topics, etc.
+// aren't captured by tmFetchDevices() yet -- need to see the real shape first).
+static void handleDebugTmDevices() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  bool loggedIn = tm.loggedIn;
+  xSemaphoreGive(stateMutex);
+  tmLastErr = "";
+  if (!loggedIn && !tmLogin()) { web.send(200, "text/plain", "login failed: " + tmLastErr); return; }
+  HTTPClient http;
+  if (!http.begin(tmApiBase() + "/app/device/share/my/device/list")) { web.send(200, "text/plain", "http.begin failed"); return; }
+  tmAddAuthHeaders(http, "");
+  http.setTimeout(8000);
+  int code = http.POST((uint8_t *)nullptr, 0);
+  String resp = code > 0 ? http.getString() : http.errorToString(code);
+  http.end();
+  web.send(200, "text/plain", "HTTP " + String(code) + ":\n" + resp);
 }
 
 // A friendly page around /screen.bmp: full-size, auto-refreshing, with a caption and a
@@ -1234,7 +1574,9 @@ static void startServices() {
   web.on("/recalibrate", HTTP_POST, handleRecalibrate);
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);
   web.on("/debug/tmlogin", HTTP_GET, handleDebugTmLogin);
+  web.on("/debug/tmstatus", HTTP_GET, handleDebugTmStatus);
   web.on("/debug/tmcert", HTTP_GET, handleDebugTmCert);
+  web.on("/debug/tmdevices", HTTP_GET, handleDebugTmDevices);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
   web.on("/share", HTTP_GET, handleShare);
   ElegantOTA.begin(&web);
@@ -1251,7 +1593,19 @@ static void startServices() {
 // ------------------------------------------------------------------ setup / loop
 void setup() {
   Serial.begin(115200);
+  // Snapshot whatever tmStage says *before* anything in this boot can overwrite it --
+  // on a true cold power-on this RTC-retained memory is uninitialized garbage, which
+  // esp_reset_reason() tells apart from an actual prior crash.
+  bool wasCrash = esp_reset_reason() == ESP_RST_PANIC || esp_reset_reason() == ESP_RST_TASK_WDT ||
+                  esp_reset_reason() == ESP_RST_INT_WDT || esp_reset_reason() == ESP_RST_WDT;
+  if (wasCrash) {
+    strlcpy(tmStageAtBoot, tmStage, sizeof(tmStageAtBoot));
+  } else {
+    strlcpy(tmStageAtBoot, "(not a crash)", sizeof(tmStageAtBoot));
+  }
+  tmSetStage("boot");
   stateMutex = xSemaphoreCreateMutex();
+  tmMqttMutex = xSemaphoreCreateMutex();
   for (int i = 0; i < 16; i++) tmDeviceSn += "0123456789abcdef"[random(16)];
   tft.init();
   settingsLoad();
@@ -1296,7 +1650,10 @@ void setup() {
     static bool pollTaskStarted = false;
     if (!pollTaskStarted) {
       pollTaskStarted = true;
-      xTaskCreatePinnedToCore(haPollTask, "haPoll", 8192, nullptr, 1, nullptr, 0);
+      // 16K, not the original 8K: a full mbedTLS handshake (standalone mode's MQTT/TLS
+      // connect) is known to need a deep call stack, and the device crash-looped in
+      // testing until this was raised -- 8K was fine for plain HTTP, not for TLS.
+      xTaskCreatePinnedToCore(haPollTask, "haPoll", 16384, nullptr, 1, nullptr, 0);
     }
     drawCookScreen();
   });

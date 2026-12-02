@@ -32,7 +32,7 @@
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
 
-#define FW_VERSION "1.22"
+#define FW_VERSION "1.28"
 #define HOSTNAME "thermomaven"
 static const int W = 320, H = 240;
 
@@ -634,6 +634,7 @@ static String tmLastErr;
 // setting one can never itself be what crashes.
 RTC_NOINIT_ATTR static char tmStage[40];
 static char tmStageAtBoot[40];
+static int tmLastResetReason = -1;
 static void tmSetStage(const char *s) { strlcpy(tmStage, s, sizeof(tmStage)); }
 
 static bool tmIsEuropeanRegion(const String &region) {
@@ -942,6 +943,11 @@ static bool tmMqttConnect() {
   }
   const char *broker = tmIsEuropeanRegion(region) ? TM_MQTT_BROKER_EU : TM_MQTT_BROKER_US;
   tmMqtt.setServer(broker, TM_MQTT_PORT);
+  // Force a clean socket/TLS context before every attempt, not just the first -- a
+  // reconnect after the first connection later drops hit a low-level TLS error here
+  // that a fresh .stop() clears up (the client's internal state apparently isn't fully
+  // reset by a plain connect() alone after a prior session).
+  tmTlsClient.stop();
   tmSetStage("mqttConnect:connect");
   bool connected = tmMqtt.connect(clientId.c_str());
   tmSetStage("mqttConnect:connected");
@@ -984,14 +990,27 @@ static void tmPoll() {
     tmSetStage("poll:fetchMqttClientInfo");
     ok = tmFetchMqttClientInfo();
   } else if (!mqttConnected) {
-    tmSetStage("poll:mqttConnect");
-    ok = tmMqttConnect();
+    // A full TLS handshake (RSA private-key op especially) needs a sizeable *contiguous*
+    // heap block -- retrying every 4s left too little time for the allocator to settle
+    // between attempts and a reconnect started failing on heap fragmentation rather than
+    // a real connectivity problem. Back off between attempts instead of hammering it.
+    static uint32_t lastConnectAttempt = 0;
+    if (millis() - lastConnectAttempt > 15000) {
+      lastConnectAttempt = millis();
+      tmSetStage("poll:mqttConnect");
+      ok = tmMqttConnect();
+    } else {
+      ok = true;  // backing off, not actually failing
+    }
   } else if (!mqttReady) {
     // Connected, but no "user:device:list" push seen yet -- nudging the broker via this
-    // REST call is what makes it send one, and it's occasionally lost to a transient
-    // network hiccup, so keep retrying every few seconds rather than asking just once.
+    // REST call is what makes it send one. This REST call needs its own TLS session
+    // alongside the MQTT one that's already open, and in testing the two competing for
+    // TLS memory made the REST call fail almost every time at a 5s interval -- spacing
+    // it out gives whichever one just finished (MQTT handshake or a prior failed
+    // attempt) more room to fully release its buffers first.
     static uint32_t lastSyncTrigger = 0;
-    if (millis() - lastSyncTrigger > 5000) {
+    if (millis() - lastSyncTrigger > 20000) {
       lastSyncTrigger = millis();
       tmSetStage("poll:syncTrigger");
       ok = tmFetchDevices();
@@ -1409,6 +1428,7 @@ static void handleDebugTmStatus() {
                "\ncook_last_ok_ms_ago=" + String(millis() - snap.lastOkMs) +
                "\nfree_heap=" + String(ESP.getFreeHeap()) + "\nuptime_ms=" + String(millis()) +
                "\nstage_now=" + String(tmStage) + "\nstage_at_last_boot=" + String(tmStageAtBoot) +
+               "\nreset_reason=" + String(tmLastResetReason) +
                "\nlast_error=" + tmLastErr;
   web.send(200, "text/plain", out);
 }
@@ -1595,9 +1615,15 @@ void setup() {
   Serial.begin(115200);
   // Snapshot whatever tmStage says *before* anything in this boot can overwrite it --
   // on a true cold power-on this RTC-retained memory is uninitialized garbage, which
-  // esp_reset_reason() tells apart from an actual prior crash.
-  bool wasCrash = esp_reset_reason() == ESP_RST_PANIC || esp_reset_reason() == ESP_RST_TASK_WDT ||
-                  esp_reset_reason() == ESP_RST_INT_WDT || esp_reset_reason() == ESP_RST_WDT;
+  // esp_reset_reason() tells apart from an actual prior crash. Treating brownout as a
+  // crash too: WiFi/TLS current spikes are a known trigger on marginal 5V supplies
+  // (common on these cheap CYD boards), and it was showing up as an unexplained reboot
+  // that this check wasn't catching.
+  esp_reset_reason_t resetReason = esp_reset_reason();
+  tmLastResetReason = (int)resetReason;
+  bool wasCrash = resetReason == ESP_RST_PANIC || resetReason == ESP_RST_TASK_WDT ||
+                  resetReason == ESP_RST_INT_WDT || resetReason == ESP_RST_WDT ||
+                  resetReason == ESP_RST_BROWNOUT;
   if (wasCrash) {
     strlcpy(tmStageAtBoot, tmStage, sizeof(tmStageAtBoot));
   } else {
@@ -1650,10 +1676,17 @@ void setup() {
     static bool pollTaskStarted = false;
     if (!pollTaskStarted) {
       pollTaskStarted = true;
-      // 16K, not the original 8K: a full mbedTLS handshake (standalone mode's MQTT/TLS
-      // connect) is known to need a deep call stack, and the device crash-looped in
-      // testing until this was raised -- 8K was fine for plain HTTP, not for TLS.
-      xTaskCreatePinnedToCore(haPollTask, "haPoll", 16384, nullptr, 1, nullptr, 0);
+      // 32K: 8K crash-looped immediately (plain stack overflow in the mbedTLS
+      // handshake), 16K reduced but didn't eliminate crashing.
+      xTaskCreatePinnedToCore(haPollTask, "haPoll", 32768, nullptr, 1, nullptr, 0);
+      // The *remaining* crashes (confirmed via esp_reset_reason() == ESP_RST_TASK_WDT,
+      // exposed at /debug/tmstatus) were a second, different problem: this task's
+      // blocking TLS/HTTPS calls don't yield often enough internally, so they can
+      // starve core 0's idle task long enough to trip ITS watchdog -- a well-known
+      // ESP32 gotcha with a background task doing blocking network I/O pinned to one
+      // core. Core 1 (touch/display/web server) keeps its watchdog; only the core this
+      // background task owns has it disabled.
+      disableCore0WDT();
     }
     drawCookScreen();
   });

@@ -29,7 +29,7 @@
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
 
-#define FW_VERSION "1.9"
+#define FW_VERSION "1.10"
 #define HOSTNAME "thermomaven"
 static const int W = 320, H = 240;
 
@@ -668,8 +668,11 @@ static bool tmLogin() {
     String resp = http.getString();
     if (!deserializeJson(doc, resp)) {
       if (String((const char *)(doc["code"] | "")) == "0") {
-        String token = String((const char *)(doc["data"]["token"] | ""));
-        String userId = String((const char *)(doc["data"]["userId"] | ""));
+        // .as<String>() rather than the (const char*)(x | "") pattern: these fields can
+        // come back as JSON numbers (seen in practice for userId), which the latter
+        // silently turns into "" instead of converting.
+        String token = doc["data"]["token"].as<String>();
+        String userId = doc["data"]["userId"].as<String>();
         ok = token.length() > 0;
         xSemaphoreTake(stateMutex, portMAX_DELAY);
         tm.token = token;
@@ -719,8 +722,10 @@ static bool tmFetchDevices() {
   JsonArray devices = doc["data"].as<JsonArray>();
   if (devices.isNull() || devices.size() == 0) { tmLastErr = "no devices on this ThermoMaven account"; return false; }
   JsonObject d0 = devices[0];
-  String deviceId = String((const char *)(d0["deviceId"] | ""));
-  String deviceModel = String((const char *)(d0["deviceModel"] | ""));
+  // deviceId came back as a JSON number in testing against a real account, not a
+  // string -- .as<String>() handles either.
+  String deviceId = d0["deviceId"].as<String>();
+  String deviceModel = d0["deviceModel"].as<String>();
   bool haveDevice = deviceId.length() > 0;
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   tm.deviceId = deviceId;

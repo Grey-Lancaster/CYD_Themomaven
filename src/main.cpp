@@ -29,7 +29,7 @@
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
 
-#define FW_VERSION "1.10"
+#define FW_VERSION "1.12"
 #define HOSTNAME "thermomaven"
 static const int W = 320, H = 240;
 
@@ -63,6 +63,13 @@ struct Settings {
   String tmEmail = "";
   String tmPassword = "";
   String tmRegion = "US";
+
+  // MQTT (AWS IoT) client identity for live probe data. ThermoMaven hands these out as
+  // a PKCS#12 bundle encrypted with a legacy scheme (RC2-40 + indefinite-length BER)
+  // the ESP32's crypto library can't parse, so they're extracted to plain PEM once
+  // (see README) and pasted in here instead of being re-derived on every boot.
+  String tmClientCert = "";
+  String tmClientKey = "";
 };
 Settings cfg;
 
@@ -80,6 +87,8 @@ static void settingsLoad() {
   cfg.tmEmail = prefs.getString("tmEmail", cfg.tmEmail);
   cfg.tmPassword = prefs.getString("tmPass", cfg.tmPassword);
   cfg.tmRegion = prefs.getString("tmRegion", cfg.tmRegion);
+  cfg.tmClientCert = prefs.getString("tmCert", cfg.tmClientCert);
+  cfg.tmClientKey = prefs.getString("tmKey", cfg.tmClientKey);
   prefs.end();
 }
 
@@ -97,6 +106,8 @@ static void settingsSave() {
   prefs.putString("tmEmail", cfg.tmEmail);
   prefs.putString("tmPass", cfg.tmPassword);
   prefs.putString("tmRegion", cfg.tmRegion);
+  prefs.putString("tmCert", cfg.tmClientCert);
+  prefs.putString("tmKey", cfg.tmClientKey);
   prefs.end();
 }
 
@@ -735,6 +746,27 @@ static bool tmFetchDevices() {
   return haveDevice;
 }
 
+// Fetches the MQTT cert-issuance response as raw JSON text, for inspection -- a
+// one-off investigative tool, not yet wired into regular polling. Each call to
+// /app/mqtt/cert/apply hands out a short-lived cert/password, per the HA integration's
+// source, so there isn't a lasting secret sitting in this response once it's old.
+static bool tmFetchMqttCertRaw(String &rawOut) {
+  HTTPClient http;
+  if (!http.begin(tmApiBase() + "/app/mqtt/cert/apply")) { tmLastErr = "http.begin() failed"; return false; }
+  if (!tmAddAuthHeaders(http, "")) { http.end(); return false; }
+  http.setTimeout(8000);
+  int code = http.POST((uint8_t *)nullptr, 0);
+  bool ok = false;
+  if (code == 200) {
+    rawOut = http.getString();
+    ok = true;
+  } else {
+    tmLastErr = "mqtt cert HTTP " + String(code) + ": " + (code > 0 ? http.getString() : http.errorToString(code));
+  }
+  http.end();
+  return ok;
+}
+
 // Logs in and finds the device if needed; once both are done, live data needs the
 // MQTT layer described above, so current/target/cook-state are left as-is (NaN/"--")
 // rather than faked -- only the connectivity dot reflects standalone's own state here.
@@ -1011,6 +1043,16 @@ static void handleRoot() {
   html += "<label>ThermoMaven account password (leave blank to keep the current one)</label>"
           "<input type='password' name='tmPass' placeholder='" + String(cfg.tmPassword.length() ? "(unchanged)" : "") + "'>";
   html += "<label>ThermoMaven account region (e.g. US, UK, DE)</label><input type='text' name='tmRegion' value='" + htmlEscape(cfg.tmRegion) + "'>";
+  html += "<label>MQTT client certificate, PEM (one-time setup, see README) -- leave blank to keep the current one"
+          " (" + String(cfg.tmClientCert.length() ? "saved" : "not set") + ")</label>"
+          "<textarea name='tmCert' rows='6' style='width:100%;box-sizing:border-box;margin-top:4px;"
+          "font-family:monospace;font-size:12px;border:1px solid #2c3440;border-radius:6px;"
+          "background:#1a2029;color:#e6e9ef' placeholder='-----BEGIN CERTIFICATE-----'></textarea>";
+  html += "<label>MQTT client private key, PEM -- leave blank to keep the current one"
+          " (" + String(cfg.tmClientKey.length() ? "saved" : "not set") + ")</label>"
+          "<textarea name='tmKey' rows='6' style='width:100%;box-sizing:border-box;margin-top:4px;"
+          "font-family:monospace;font-size:12px;border:1px solid #2c3440;border-radius:6px;"
+          "background:#1a2029;color:#e6e9ef' placeholder='-----BEGIN PRIVATE KEY-----'></textarea>";
   html += "<div class='row'><input type='checkbox' name='flip' id='flip'" + String(cfg.flipped ? " checked" : "") + "><label for='flip' style='margin:0'>Rotate screen 180&deg;</label></div>";
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
   html += "<input type='submit' value='Save'></form>";
@@ -1040,6 +1082,8 @@ static void handleSettingsPost() {
   if (web.hasArg("tmEmail")) cfg.tmEmail = web.arg("tmEmail");
   if (web.hasArg("tmPass") && web.arg("tmPass").length()) cfg.tmPassword = web.arg("tmPass");
   if (web.hasArg("tmRegion")) cfg.tmRegion = web.arg("tmRegion");
+  if (web.hasArg("tmCert") && web.arg("tmCert").length()) cfg.tmClientCert = web.arg("tmCert");
+  if (web.hasArg("tmKey") && web.arg("tmKey").length()) cfg.tmClientKey = web.arg("tmKey");
   cfg.flipped = web.hasArg("flip");
   cfg.invertColors = web.hasArg("inv");
   xSemaphoreGive(stateMutex);
@@ -1095,6 +1139,20 @@ static void handleDebugTmLogin() {
                "\ndevice_id=" + deviceId + "\ndevice_model=" + deviceModel +
                "\nlast_error=" + tmLastErr;
   web.send(200, "text/plain", out);
+}
+
+// Investigative only: dumps the raw /app/mqtt/cert/apply response so its actual shape
+// (field names, whether p12Url is directly fetchable, etc.) can be inspected before the
+// MQTT/mTLS client gets built against it.
+static void handleDebugTmCert() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  bool loggedIn = tm.loggedIn;
+  xSemaphoreGive(stateMutex);
+  tmLastErr = "";
+  if (!loggedIn && !tmLogin()) { web.send(200, "text/plain", "login failed: " + tmLastErr); return; }
+  String raw;
+  bool ok = tmFetchMqttCertRaw(raw);
+  web.send(200, "text/plain", ok ? raw : ("fetch failed: " + tmLastErr));
 }
 
 // A friendly page around /screen.bmp: full-size, auto-refreshing, with a caption and a
@@ -1176,6 +1234,7 @@ static void startServices() {
   web.on("/recalibrate", HTTP_POST, handleRecalibrate);
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);
   web.on("/debug/tmlogin", HTTP_GET, handleDebugTmLogin);
+  web.on("/debug/tmcert", HTTP_GET, handleDebugTmCert);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
   web.on("/share", HTTP_GET, handleShare);
   ElegantOTA.begin(&web);

@@ -4,6 +4,10 @@ A desk display for a [ThermoMaven](https://www.thermomaven.com/) G1 meat thermom
 ~$15 ESP32 "Cheap Yellow Display" (CYD) board: current probe temperature, target
 temperature and cooking state, with a tap on the target to change it.
 
+![The display on the Freenove 4-inch board, in standalone mode](docs/screenshot.png)
+
+*Sample readings, captured from the board's own `/screen.bmp` mirror.*
+
 It has two data-source modes, picked on the settings page:
 - **Home Assistant** (the default) -- talks to HA's local REST API, via the fixed
   [ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha) integration.

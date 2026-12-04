@@ -19,7 +19,9 @@ It has two data-source modes, picked on the settings page:
 
 **Easiest: the [web installer](https://grey-lancaster.github.io/Thermomaven/)** -- Chrome or Edge
 on a computer, board plugged in by USB, click Install. Releases cover the **Freenove ESP32
-Display 4.0-inch** (`cyd40`) and the **2.8" yellow CYD** (ESP32-2432S028, `cyd`).
+Display 4.0-inch** (`cyd40`), the **2.8" yellow CYD** (ESP32-2432S028, `cyd`), the **Freenove
+FNK0104S 4.0" ESP32-S3** (`freenove4`), and the **Freenove FNK0104B/AB 2.8" ESP32-S3**
+(`freenove28`).
 
 Every [release](https://github.com/Grey-Lancaster/Thermomaven/releases/latest) also has, per board:
 - `ThermoMaven-<board>-factory.bin` -- the complete image, flashed at offset 0
@@ -128,7 +130,7 @@ unaffected either way.
 
 ## Pins / board
 
-Three boards are supported, selected by PlatformIO environment (`pio run -e <env>`):
+Four boards are supported, selected by PlatformIO environment (`pio run -e <env>`):
 
 - **`cyd`** -- standard 2.8" CYD (ESP32-2432S028R): ILI9341 320x240 display over SPI,
   resistive XPT2046 touch on its own pins.
@@ -138,5 +140,9 @@ Three boards are supported, selected by PlatformIO environment (`pio run -e <env
   octal PSRAM, 16MB flash): same ST7796 480x320 panel as `cyd40`, but a different chip
   (ESP32-S3, not plain ESP32) with capacitive FT6336U touch over I2C instead of resistive
   touch -- no calibration needed, since it reports absolute panel coordinates directly.
+  Its panel has no MISO/readback wire, so `/share` and `/screen.bmp` aren't available.
+- **`freenove28`** -- Freenove FNK0104B/AB 2.8" ESP32-S3 display: same ESP32-S3-WROOM-1-N16R8
+  chip and capacitive FT6336U touch as `freenove4`, but a 2.8" ILI9341 320x240 panel (like
+  `cyd`'s, same physical size) with a working MISO wire, so `/share`/`/screen.bmp` work.
 
 See `platformio.ini` for the exact wiring (SPI/I2C pins, flash settings) for each board.

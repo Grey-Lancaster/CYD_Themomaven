@@ -39,11 +39,13 @@
 #include <vector>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.10"
+#define FW_VERSION "0.9.19"
+// Each board gets its own hostname so several can run on the network at once instead of
+// colliding over the same thermomaven.local name.
 #ifdef BOARD_FREENOVE4
-// Distinct from the existing cyd40 board's "thermomaven" hostname, so both can run on
-// the network at once instead of colliding over the same thermomaven.local name.
 #define HOSTNAME "thermomaven4"
+#elif defined(BOARD_FREENOVE28)
+#define HOSTNAME "thermomaven28"
 #else
 #define HOSTNAME "thermomaven"
 #endif
@@ -169,7 +171,7 @@ static bool haveAff = false;
 static uint16_t touchCalData[5];
 #endif
 
-#if !defined(BOARD_CYD40) && !defined(BOARD_FREENOVE4)
+#if !defined(BOARD_CYD40) && !defined(BOARD_FREENOVE4) && !defined(BOARD_FREENOVE28)
 // bit-banged XPT2046 on its own dedicated pins (not shared with the TFT's SPI bus),
 // same driver as CYD-OBD2 / CYD-PhotoFrame's 2.8" build.
 #define XPT2046_IRQ 36
@@ -258,10 +260,12 @@ static bool rawTouched(RawTouch &p) {
   return true;
 }
 #else
-// BOARD_FREENOVE4: FT6336U capacitive touch over I2C -- a different mechanism entirely
-// from the two boards above (no shared SPI bus, no pressure reading). Ported from
-// CYD-PhotoFrame's touch.cpp for this exact board: the controller reports the panel's
-// native portrait frame (rawX 0..319, rawY 0..479), remapped below into whichever of
+// BOARD_FREENOVE4 / BOARD_FREENOVE28: FT6336U capacitive touch over I2C -- a different
+// mechanism entirely from the two boards above (no shared SPI bus, no pressure reading),
+// but identical wiring (same I2C pins/address) on both these boards. Ported from
+// CYD-PhotoFrame's touch.cpp: the controller reports the panel's native portrait frame
+// (rawX 0..W_landscape-1, rawY 0..H_landscape-1 -- a 90-degree-rotated panel's portrait
+// width/height swap with its landscape height/width), remapped below into whichever of
 // this firmware's two landscape rotations (tft.setRotation(1) or (3), see
 // applyRotation()) is active. zRaw has no real meaning for capacitive touch; it's just
 // set above rawTouched()'s 400 threshold so a touch reads as "pressed" like the other
@@ -378,7 +382,7 @@ static void calibrateTouch() {
   haveAff = true;
   return;
 #endif
-#ifdef BOARD_FREENOVE4
+#if defined(BOARD_FREENOVE4) || defined(BOARD_FREENOVE28)
   // Capacitive touch reports absolute panel coordinates directly (see rawTouched()
   // above) -- no calibration step needed.
   haveAff = true;
@@ -449,7 +453,7 @@ static bool touchXY(int &x, int &y) {
   y = constrain((int)uy, 0, H - 1);
   return true;
 #endif
-#ifdef BOARD_FREENOVE4
+#if defined(BOARD_FREENOVE4) || defined(BOARD_FREENOVE28)
   // rawTouched() above already maps into pixel space for whichever rotation is active
   // (it reads tft.getRotation() itself) -- no separate flip/affine math needed here,
   // same reasoning as the BOARD_CYD40 branch above.
@@ -491,7 +495,7 @@ static void loadTouchAff() {
   if (haveAff) tft.setTouch(touchCalData);
   return;
 #endif
-#ifdef BOARD_FREENOVE4
+#if defined(BOARD_FREENOVE4) || defined(BOARD_FREENOVE28)
   // No calibration data to load -- see calibrateTouch().
   haveAff = true;
   return;
@@ -1592,14 +1596,16 @@ static bool tmSetTarget(float newTemp) {
 }
 
 // ------------------------------------------------------------------ cook screen + keypad
-// Scaled from the original 320x240 design (90,112,140,44) so cyd40/freenove4's bigger
+// Scaled from the original 320x240 design (90,112,140,36) so cyd40/freenove4's bigger
 // 480x320 panel gets a proportionally bigger, correctly centered target box instead of a
-// small one sized for the smaller screen.
+// small one sized for the smaller screen. Shorter than the original 44px: font 4's
+// nominal bounding box has more empty space below the baseline than above it (it has no
+// descenders, "170F"), which read as the number sitting high in a taller box.
 #if defined(BOARD_CYD40) || defined(BOARD_FREENOVE4)
-static const Btn targetBox = {90 * W / 320, 112 * H / 240, 140 * W / 320, 44 * H / 240};
+static const Btn targetBox = {90 * W / 320, 112 * H / 240, 140 * W / 320, 36 * H / 240};
 #else
 // Narrower on the 2.8" screen so the battery labels either side have room.
-static const Btn targetBox = {100, 114, 120, 44};
+static const Btn targetBox = {100, 114, 120, 36};
 #endif
 static bool keypadOpen = false;
 static String keypadEntry;
@@ -1711,11 +1717,9 @@ static bool battLow(float v) { return !isnan(v) && v <= 20; }
 static void battLayout(int &bxL, int &bxR, int &byVal) {
   bxL = targetBox.x / 2;
   bxR = targetBox.x + targetBox.w + (W - targetBox.x - targetBox.w) / 2;
-#if defined(BOARD_CYD40) || defined(BOARD_FREENOVE4)
-  byVal = targetBox.y + targetBox.h - 18;
-#else
-  byVal = targetBox.y + targetBox.h - 10;
-#endif
+  // Match drawButtonEx()'s own text position (b.y + b.h/2) exactly, so the battery
+  // percentages line up with the target box's number instead of sitting below it.
+  byVal = targetBox.y + targetBox.h / 2;
 }
 // Just the two percentages, so blinking doesn't repaint the whole screen. 20% or below
 // blinks red: in the off phase the same text is drawn in the background colour, which
@@ -1826,14 +1830,10 @@ static void updateCookValues(const CookStatus &snap) {
   // Bold white-on-black (vs. a pastel fill/text pair) so the target stays readable
   // whether or not invert-colours is on -- a full invert just swaps black and white.
   // drawButtonEx() fills its own button area first, so this is self-clearing.
-#if defined(BOARD_CYD40) || defined(BOARD_FREENOVE4)
-  // These boards' targetBox is a lot roomier (210x58) than the 2.8" screen's (120x44),
-  // so font 2 there left the number looking small next to the big PROBE/GRILL readouts.
-  uint8_t targetFont = 4;
-#else
-  uint8_t targetFont = 2;
-#endif
-  drawButtonEx(targetBox, (isnan(snap.target) ? "--" : String((int)roundf(snap.target)) + "F").c_str(), C_ACCENT, C_BG, C_TEXT, targetFont);
+  // Font 2 left the number looking small next to the battery percentages (also font 4)
+  // beside it and the big PROBE/GRILL readouts above -- 120x44 (the 2.8" boards' box) is
+  // still roomy enough for font 4.
+  drawButtonEx(targetBox, (isnan(snap.target) ? "--" : String((int)roundf(snap.target)) + "F").c_str(), C_ACCENT, C_BG, C_TEXT, 4);
 
   // Battery levels in the free space either side of the target box (standalone mode
   // only -- HA mode doesn't read them). The probe's level disappears while it's docked.
@@ -1896,7 +1896,10 @@ static void drawCookScreen() {
   if (cfg.tmMode == "standalone") {
     int bxL, bxR, byVal;
     battLayout(bxL, bxR, byVal);
-    int byLabel = targetBox.y + 10;
+    // Same height as "TARGET (tap)" above the box, not inside the value row below --
+    // byVal now sits at the box's own vertical center (see battLayout()), which left no
+    // room for a label at the old targetBox.y+10 without overlapping the value text.
+    int byLabel = targetBox.y - 10;
     tft.setTextColor(C_LABEL, C_BG);
     tft.drawString("PROBE BATT", bxL, byLabel, 2);
     tft.drawString("BASE BATT", bxR, byLabel, 2);
@@ -2506,7 +2509,14 @@ static void handleDebugTmDevices() {
 static void handleShare() {
 #ifdef BOARD_FREENOVE4
   // This board's panel has no MISO/SDO line wired, so there's no pixel data to mirror.
-  web.send(200, "text/plain", "Screen mirror isn't available on this board (its panel has no readback wire).");
+  String html;
+  html.reserve(512);
+  html += htmlHead("ThermoMaven - share");
+  html += "<h1>ThermoMaven</h1>";
+  html += "<p class='muted'>Screen mirror isn't available on this board (its panel has no readback wire).</p>";
+  html += "<p><a href='/'>Back</a></p>";
+  html += "</main></body></html>";
+  web.send(200, "text/html", html);
 #else
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   CookStatus snap = cook;
@@ -2577,6 +2587,14 @@ static void handleScreenBmp() {
       auto unswap = [](uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); };
       uint16_t next = (x + 1 < W) ? unswap(rowPix[x + 1]) : 0;
       p = (uint16_t)((unswap(p) << 1) | (next >> 15));
+#elif defined(BOARD_FREENOVE28)
+      // Unlike cyd40/freenove4, this board's readback is a plain byte-swap with no extra
+      // bit shift -- confirmed via /debug/rawpix (grey label 0x8410 reads back as exactly
+      // byte-swapped 0x1084, green 0x07E0 as exactly 0xE007). Applying the one-bit-late
+      // undo above corrupted dim colors (grey labels went near-black) while leaving bright
+      // saturated colors looking almost right by coincidence (white is a fixed point of
+      // that transform; green only lost its bottom bit).
+      p = (uint16_t)((p >> 8) | (p << 8));
 #else
       // The 2.8" ILI9341 readback is two bytes out of step in its R,G,B byte stream: each
       // value TFT_eSPI returns (byte-swapped) holds this pixel's blue in its red slot, and
@@ -2842,12 +2860,33 @@ void loop() {
     bool themeForced = screenThemeChanged;
     bool forced = millis() - lastForced > 4000 || themeForced;
     screenThemeChanged = false;
-    if (changed || forced) {
-      // Only a first draw or a theme change needs the static chrome redrawn too (fonts/
-      // colors change for the whole screen, not just the values) -- everything else is
-      // just one or more fields changing, handled by updateCookValues() with no
+    // While still unconfigured, drawCookScreen() redirects to drawSetupScreen() instead of
+    // drawing the cook chrome -- so updateCookValues() (which assumes the chrome is already
+    // on screen) would paint cook values over the setup screen instead.
+    static bool lastNeedsSetup = true;
+    bool nowNeedsSetup = needsSetup();
+    bool setupStateChanged = nowNeedsSetup != lastNeedsSetup;
+    lastNeedsSetup = nowNeedsSetup;
+    if (nowNeedsSetup) {
+      // The setup screen's own content (hostname/IP, what's missing) doesn't depend on
+      // cook data at all, so an ordinary "changed" from poll data drifting while
+      // unconfigured (e.g. haOk toggling) is not a reason to redraw it -- that drove
+      // drawSetupScreen()'s tft.fillScreen() on every poll tick, which is what was
+      // blinking the screen. Only a first draw, a theme change, or actually entering
+      // this state is worth repainting for.
+      if (!haveLastDrawn || themeForced || setupStateChanged) {
+        drawCookScreen();
+        lastDrawn = snap;
+        haveLastDrawn = true;
+        lastForced = millis();
+      }
+    } else if (changed || forced) {
+      // Only a first draw, a theme change, or just finishing setup needs the static
+      // chrome redrawn too (fonts/colors change for the whole screen, or the chrome was
+      // never actually drawn while the setup screen was up) -- everything else is just
+      // one or more fields changing, handled by updateCookValues() with no
       // tft.fillScreen() anywhere in it (see its own comment for why that matters here).
-      if (!haveLastDrawn || themeForced) drawCookScreen();
+      if (!haveLastDrawn || themeForced || setupStateChanged) drawCookScreen();
       else updateCookValues(snap);
       lastDrawn = snap;
       haveLastDrawn = true;

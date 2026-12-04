@@ -18,9 +18,10 @@ jobs:
       matrix:
         # Released boards. Partition table (0x8000) and otadata/boot_app0 (0xe000) sit at the
         # same offsets on every chip here; only the bootloader offset, chip name and flash
-        # settings passed to esptool differ between the plain-ESP32 boards and the ESP32-S3 one.
+        # settings passed to esptool differ between the plain-ESP32 boards and the ESP32-S3 ones.
         # cyd40 = Freenove 4.0" (ST7796, plain ESP32), cyd = 2.8" yellow CYD (ILI9341, plain ESP32),
-        # freenove4 = Freenove FNK0104S 4.0" (ST7796, ESP32-S3 -- bootloader at 0x0, not 0x1000).
+        # freenove4 = Freenove FNK0104S 4.0" (ST7796, ESP32-S3 -- bootloader at 0x0, not 0x1000),
+        # freenove28 = Freenove FNK0104B/AB 2.8" (ILI9341, ESP32-S3, same bootloader offset as freenove4).
         include:
           - env: cyd40
             chip: esp32
@@ -33,6 +34,11 @@ jobs:
             flash_freq: 40m
             flash_size: 4MB
           - env: freenove4
+            chip: esp32s3
+            bootloader_offset: "0x0"
+            flash_freq: 80m
+            flash_size: 16MB
+          - env: freenove28
             chip: esp32s3
             bootloader_offset: "0x0"
             flash_freq: 80m
@@ -107,6 +113,7 @@ jobs:
             - **Freenove ESP32 Display 4.0-inch** (plain ESP32, ST7796 480×320, resistive touch): files `ThermoMaven-cyd40-*`.
             - **2.8-inch yellow Cheap Yellow Display** (ESP32-2432S028, ILI9341 320×240): files `ThermoMaven-cyd-*`.
             - **Freenove FNK0104S 4.0-inch ESP32-S3 Display** (ESP32-S3, ST7796 480×320, capacitive touch): files `ThermoMaven-freenove4-*`.
+            - **Freenove FNK0104B/AB 2.8-inch ESP32-S3 Display** (ESP32-S3, ILI9341 320×240, capacitive touch): files `ThermoMaven-freenove28-*`.
 
             ## Files in this release
 
@@ -114,6 +121,21 @@ jobs:
               Or: `esptool.py --chip esp32 write_flash 0x0 ThermoMaven-<board>-factory.bin`
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
+
+            ## New in 0.9.19
+
+            - **The Freenove FNK0104B/AB 2.8-inch ESP32-S3 display is now supported** (in the web
+              installer too): capacitive touch, no calibration needed, and a working `/share`
+              screen mirror (unlike `freenove4`, this panel has a MISO/readback wire).
+            - Fixed a setup-screen overlap/flicker bug that could show the cook screen and the
+              WiFi setup screen on top of each other, or blink the setup screen on every poll tick.
+            - Bigger target-temperature font, and tighter alignment between the target box and
+              the battery percentages beside it.
+
+            ## New in 0.9.11
+
+            - The "screen mirror isn't available" page (freenove4) is a styled page with a
+              Back link instead of plain text.
 
             ## New in 0.9.10
 

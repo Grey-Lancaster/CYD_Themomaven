@@ -1661,7 +1661,11 @@ static void drawCookScreen() {
   // only -- HA mode doesn't read them). The probe's level disappears while it's docked.
   if (cfg.tmMode == "standalone") {
     int bxL = targetBox.x / 2, bxR = targetBox.x + targetBox.w + (W - targetBox.x - targetBox.w) / 2;
+#ifdef BOARD_CYD40
     int byLabel = targetBox.y + 10, byVal = targetBox.y + targetBox.h - 18;
+#else
+    int byLabel = targetBox.y + 10, byVal = targetBox.y + targetBox.h - 12;
+#endif
     auto pct = [](float v) { return isnan(v) ? String("--") : String((int)roundf(v)) + "%"; };
     auto pctColor = [](float v) { return isnan(v) ? C_LABEL : (v <= 20 ? C_BAD : (v <= 40 ? C_WARN : C_TEXT)); };
     tft.setTextColor(C_LABEL, C_BG);
@@ -2037,6 +2041,20 @@ static void handleDebugTmStatus() {
 // Investigative: memory by capability class plus real malloc() probes at the sizes lwIP
 // needs for outgoing TCP segments, and an N-byte send in chunks of a given size -- to pin
 // down why any response bigger than one TCP segment stalls the network stack.
+// Raw readRect() values for one screen row, x0..x1 -- for working out a panel's readback
+// quirks (see handleScreenBmp). /debug/rawpix?y=60&x0=0&x1=40
+static void handleDebugRawPix() {
+  int y = web.arg("y").toInt(), x0 = web.arg("x0").toInt(), x1 = web.arg("x1").toInt();
+  x0 = constrain(x0, 0, W - 1);
+  x1 = constrain(x1, x0, min(W - 1, x0 + 63));
+  uint16_t px[64];
+  tft.readRect(x0, constrain(y, 0, H - 1), x1 - x0 + 1, 1, px);
+  String out;
+  char b[8];
+  for (int i = 0; i <= x1 - x0; i++) { snprintf(b, sizeof(b), "%04X ", px[i]); out += b; }
+  web.send(200, "text/plain", out);
+}
+
 static void handleDebugMem() {
   String out;
   const struct { const char *name; uint32_t caps; } classes[] = {
@@ -2230,6 +2248,15 @@ static void handleScreenBmp() {
       auto unswap = [](uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); };
       uint16_t next = (x + 1 < W) ? unswap(rowPix[x + 1]) : 0;
       p = (uint16_t)((unswap(p) << 1) | (next >> 15));
+#else
+      // The 2.8" ILI9341 readback is two bytes out of step in its R,G,B byte stream: each
+      // value TFT_eSPI returns (byte-swapped) holds this pixel's blue in its red slot, and
+      // the *next* pixel's red and green in its green and blue slots (a white run reads back
+      // cyan, white..., red). So this pixel's red and green come from the previous value.
+      auto unswap = [](uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); };
+      uint16_t cur = unswap(p), prev = x > 0 ? unswap(rowPix[x - 1]) : 0;
+      uint16_t r5 = ((prev >> 5) & 0x3F) >> 1, g6 = (prev & 0x1F) << 1, b5 = cur >> 11;
+      p = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
 #endif
       uint8_t r = (p >> 11) & 0x1F, g = (p >> 5) & 0x3F, b = p & 0x1F;
       uint8_t r8 = (r * 255) / 31, g8 = (g * 255) / 63, b8 = (b * 255) / 31;
@@ -2253,6 +2280,7 @@ static void startServices() {
   web.on("/debug/tmlogin", HTTP_GET, handleDebugTmLogin);
   web.on("/debug/tmstatus", HTTP_GET, handleDebugTmStatus);
   web.on("/debug/mem", HTTP_GET, handleDebugMem);
+  web.on("/debug/rawpix", HTTP_GET, handleDebugRawPix);
   web.on("/debug/sendtest", HTTP_GET, handleDebugSendTest);
   web.on("/debug/tmcert", HTTP_GET, handleDebugTmCert);
   web.on("/debug/tmdevices", HTTP_GET, handleDebugTmDevices);

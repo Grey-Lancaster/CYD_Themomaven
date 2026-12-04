@@ -35,9 +35,11 @@
 #include <esp_heap_caps.h>
 #include <multi_heap.h>
 #include <mbedtls/platform.h>
+#include <mbedtls/base64.h>
+#include <vector>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.7"
+#define FW_VERSION "0.9.8"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -1920,12 +1922,45 @@ static void handleRoot() {
   html += "<label>ThermoMaven account password (leave blank to keep the current one)</label>"
           "<input type='password' name='tmPass' placeholder='" + String(cfg.tmPassword.length() ? "(unchanged)" : "") + "'>";
   html += "<label>ThermoMaven account region (e.g. US, UK, DE)</label><input type='text' name='tmRegion' value='" + htmlEscape(cfg.tmRegion) + "'>";
+  // One-tap certificate setup: the board downloads the account's certificate bundle
+  // (/tmcert/p12), the browser unpacks it with node-forge (its old RC2 encryption is
+  // something the ESP32's mbedTLS can't read) and saves the PEM cert and key back here.
+  html += "<label>MQTT certificate and key (" +
+          String(cfg.tmClientCert.length() && cfg.tmClientKey.length() ? "saved" : "not set") + ")</label>"
+          "<button type='button' id='certBtn' onclick='autoCert()' style='margin-top:6px'>Get certificate automatically</button>"
+          "<div id='certMsg' class='muted' style='margin-top:6px'>Save your email and password first. "
+          "Needs internet access in this browser.</div>";
+  html += R"JS(<script>
+function autoCert(){
+  var m=document.getElementById('certMsg'),b=document.getElementById('certBtn');
+  function say(t){m.textContent=t}
+  b.disabled=true;say('Downloading the certificate from ThermoMaven...');
+  var lib=window.forge?Promise.resolve():new Promise(function(ok,bad){var s=document.createElement('script');
+    s.src='https://cdn.jsdelivr.net/npm/node-forge@1.3.1/dist/forge.min.js';s.onload=ok;
+    s.onerror=function(){bad(new Error('could not load the converter (no internet in this browser?)'))};document.head.appendChild(s)});
+  Promise.all([fetch('/tmcert/p12').then(function(r){return r.json()}),lib]).then(function(a){
+    var j=a[0];if(!j.ok)throw new Error(j.error||'download failed');
+    say('Converting...');
+    var p12=forge.pkcs12.pkcs12FromAsn1(forge.asn1.fromDer(forge.util.decode64(j.p12),{strict:false}),false,j.password);
+    var cb=p12.getBags({bagType:forge.pki.oids.certBag})[forge.pki.oids.certBag]||[];
+    var kb=(p12.getBags({bagType:forge.pki.oids.pkcs8ShroudedKeyBag})[forge.pki.oids.pkcs8ShroudedKeyBag]||[])
+      .concat(p12.getBags({bagType:forge.pki.oids.keyBag})[forge.pki.oids.keyBag]||[]);
+    if(!cb.length||!kb.length)throw new Error('no certificate or key in the bundle');
+    var cert=forge.pki.certificateToPem(cb[0].cert);
+    var key=forge.pki.privateKeyInfoToPem(forge.pki.wrapRsaPrivateKey(forge.pki.privateKeyToAsn1(kb[0].key)));
+    say('Saving...');
+    return fetch('/settings',{method:'POST',body:new URLSearchParams({tmCert:cert,tmKey:key})});
+  }).then(function(){say('Certificate saved. Reloading...');setTimeout(function(){location.reload()},1500)})
+  .catch(function(e){say('Could not get the certificate: '+e.message);b.disabled=false});
+}
+</script>)JS";
+  html += "<details style='margin-top:10px'><summary class='muted'>Or paste them by hand</summary>";
   html += "<label>MQTT client certificate, PEM (one-time setup, see README) -- leave blank to keep the current one"
           " (" + String(cfg.tmClientCert.length() ? "saved" : "not set") + ")</label>"
           "<textarea name='tmCert' rows='6' placeholder='-----BEGIN CERTIFICATE-----'></textarea>";
   html += "<label>MQTT client private key, PEM -- leave blank to keep the current one"
           " (" + String(cfg.tmClientKey.length() ? "saved" : "not set") + ")</label>"
-          "<textarea name='tmKey' rows='6' placeholder='-----BEGIN PRIVATE KEY-----'></textarea>";
+          "<textarea name='tmKey' rows='6' placeholder='-----BEGIN PRIVATE KEY-----'></textarea></details>";
   html += "</div>";
   html += "<div class='row'><input type='checkbox' name='flip' id='flip'" + String(cfg.flipped ? " checked" : "") + "><label for='flip' style='margin:0'>Rotate screen 180&deg;</label></div>";
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
@@ -2192,6 +2227,71 @@ static void handleDebugTmCert() {
   web.send(200, "text/plain", ok ? raw : ("fetch failed: " + tmLastErr));
 }
 
+// For the settings page's "Get certificate automatically" button: logs in if needed,
+// asks ThermoMaven for the account's MQTT certificate bundle and downloads it, and hands
+// it to the browser as base64 with its password: {"ok":true,"p12":"...","password":"..."}.
+// The browser does the unpacking (see handleRoot) since the bundle uses RC2-40, which
+// this ESP32's mbedTLS can't decrypt.
+static void handleTmCertP12() {
+  auto fail = [](const String &why) {
+    JsonDocument d;
+    d["ok"] = false;
+    d["error"] = why;
+    String out;
+    serializeJson(d, out);
+    web.send(200, "application/json", out);
+  };
+  if (cfg.tmMode != "standalone") { fail("switch Data source to Standalone and save first"); return; }
+  if (!cfg.tmEmail.length() || !cfg.tmPassword.length()) { fail("save your ThermoMaven email and password first"); return; }
+  // An open MQTT session holds most of the TLS memory; drop it so this request's own TLS
+  // handshakes have room (the poll task reconnects by itself afterwards).
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  tmMqtt.disconnect();
+  tmTlsClient.stop();
+  xSemaphoreGive(tmMqttMutex);
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  bool loggedIn = tm.loggedIn;
+  xSemaphoreGive(stateMutex);
+  tmLastErr = "";
+  if (!loggedIn && !tmLogin()) { fail("ThermoMaven login failed: " + tmLastErr); return; }
+  String raw;
+  if (!tmFetchMqttCertRaw(raw)) { fail("certificate request failed: " + tmLastErr); return; }
+  JsonDocument doc;
+  if (deserializeJson(doc, raw) || String((const char *)(doc["code"] | "")) != "0") { fail("unexpected reply: " + raw.substring(0, 120)); return; }
+  String url = doc["data"]["p12Url"] | "";
+  String pw = doc["data"]["p12Password"] | "";
+  if (!url.length() || !pw.length()) { fail("reply had no certificate link"); return; }
+
+  HTTPClient http;
+  if (!http.begin(url)) { fail("bad certificate link"); return; }
+  http.setTimeout(10000);
+  int code = http.GET();
+  if (code != 200) { fail("certificate download: HTTP " + String(code)); http.end(); return; }
+  int len = http.getSize();
+  if (len <= 0 || len > 16384) { fail("unexpected certificate size " + String(len)); http.end(); return; }
+  std::vector<uint8_t> buf(len);
+  WiFiClient *s = http.getStreamPtr();
+  int got = 0;
+  uint32_t start = millis();
+  while (got < len && millis() - start < 10000) {
+    int n = s->read(buf.data() + got, len - got);
+    if (n > 0) got += n; else delay(5);
+  }
+  http.end();
+  if (got != len) { fail("certificate download cut short"); return; }
+
+  size_t b64len = 0;
+  mbedtls_base64_encode(nullptr, 0, &b64len, buf.data(), len);
+  std::vector<unsigned char> b64(b64len + 1);
+  mbedtls_base64_encode(b64.data(), b64.size(), &b64len, buf.data(), len);
+  b64[b64len] = 0;
+  String out = "{\"ok\":true,\"p12\":\"";
+  out += (const char *)b64.data();
+  out += "\",\"password\":\"" + pw + "\"}";
+  web.send(200, "application/json", out);
+}
+
 // Investigative only: dumps the raw device-list response (probe colors, topics, etc.
 // aren't captured by tmFetchDevices() yet -- need to see the real shape first).
 static void handleDebugTmDevices() {
@@ -2302,6 +2402,7 @@ static void startServices() {
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   web.on("/", handleRoot);
   web.on("/theme", HTTP_POST, handleTheme);
+  web.on("/tmcert/p12", HTTP_GET, handleTmCertP12);
   web.on("/settings", HTTP_POST, handleSettingsPost);
   web.on("/recalibrate", HTTP_POST, handleRecalibrate);
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);

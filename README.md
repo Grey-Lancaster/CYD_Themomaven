@@ -86,9 +86,13 @@ How it works:
 - A live MQTT connection to ThermoMaven's AWS IoT broker, with a one-time setup step:
   the broker wants a per-account client certificate, issued as a PKCS#12 bundle
   encrypted with a legacy scheme (RC2-40-CBC + indefinite-length BER) the ESP32's
-  mbedTLS build can't parse. Extract it to plain PEM once with `openssl` (the
-  certificate itself is valid for years, so this shouldn't need redoing often) and
-  paste the cert and key into the two text boxes on the settings page:
+  mbedTLS build can't parse. **Easy way:** after saving your email and password, press
+  **Get certificate automatically** on the settings page. The board downloads the
+  bundle, your browser unpacks it (with [node-forge](https://github.com/digitalbazaar/forge),
+  loaded from a CDN, so the browser needs internet access) and saves the certificate
+  and key back to the board. The certificate is valid for years, so this is a one-off.
+  **By hand:** extract it to plain PEM with `openssl` and paste the cert and key into
+  the two text boxes under "Or paste them by hand":
   ```
   openssl pkcs12 -legacy -in cert.p12 -passin pass:<p12Password> -clcerts -nokeys | \
     sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p'

@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.2"
+#define FW_VERSION "0.9.3"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -49,14 +49,16 @@ static const int W = 480, H = 320;
 static const int W = 320, H = 240;
 #endif
 
-#define C_BG 0x0000
-#define C_PANEL 0x2104
-#define C_TEXT 0xFFFF
-#define C_LABEL 0x8410
-#define C_ACCENT 0xFD20  // orange
-#define C_GOOD 0x07E0    // green
-#define C_WARN 0xFFE0    // yellow
-#define C_BAD 0xF800     // red
+// Screen colours follow cfg.lightTheme (switched from the web page). The light theme
+// uses darker green/yellow/orange, since the bright ones are unreadable on white.
+#define C_BG (cfg.lightTheme ? 0xFFFF : 0x0000)
+#define C_PANEL (cfg.lightTheme ? 0xE71C : 0x2104)
+#define C_TEXT (cfg.lightTheme ? 0x0000 : 0xFFFF)
+#define C_LABEL (cfg.lightTheme ? 0x6B4D : 0x8410)
+#define C_ACCENT (cfg.lightTheme ? 0xE320 : 0xFD20)  // orange
+#define C_GOOD (cfg.lightTheme ? 0x0460 : 0x07E0)    // green
+#define C_WARN (cfg.lightTheme ? 0xB400 : 0xFFE0)    // yellow
+#define C_BAD (cfg.lightTheme ? 0xC800 : 0xF800)     // red
 
 TFT_eSPI tft = TFT_eSPI();
 Preferences prefs;
@@ -71,6 +73,7 @@ struct Settings {
 #else
   bool invertColors = true;
 #endif
+  bool lightTheme = false;     // screen (and web page) light instead of dark
   String haUrl = "http://homeassistant.local:8123";
   String haToken = "";
   String climateEntity = "climate.kitchen_thermomaven_g1_rmna_probe_1_control";
@@ -99,6 +102,7 @@ static void settingsLoad() {
   prefs.begin("thermomaven", true);
   cfg.flipped = prefs.getBool("flip", cfg.flipped);
   cfg.invertColors = prefs.getBool("inv", cfg.invertColors);
+  cfg.lightTheme = prefs.getBool("light", cfg.lightTheme);
   cfg.haUrl = prefs.getString("haUrl", cfg.haUrl);
   cfg.haToken = prefs.getString("haTok", cfg.haToken);
   cfg.climateEntity = prefs.getString("climEnt", cfg.climateEntity);
@@ -118,6 +122,7 @@ static void settingsSave() {
   prefs.begin("thermomaven", false);
   prefs.putBool("flip", cfg.flipped);
   prefs.putBool("inv", cfg.invertColors);
+  prefs.putBool("light", cfg.lightTheme);
   prefs.putString("haUrl", cfg.haUrl);
   prefs.putString("haTok", cfg.haToken);
   prefs.putString("climEnt", cfg.climateEntity);
@@ -1744,14 +1749,11 @@ static String htmlEscape(const String &s) {
 
 static String htmlHead(const String &title) {
   String html;
-  html += "<!doctype html><html><head><meta charset='utf-8'>"
+  // The page follows the screen's light/dark setting; its button switches both.
+  html += String("<!doctype html><html") + (cfg.lightTheme ? " data-theme='light'" : "") +
+          "><head><meta charset='utf-8'>"
           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-          "<title>" + title + "</title>"
-          // Light/dark choice lives in the browser (localStorage), applied before first
-          // paint so the page doesn't flash the other theme on load.
-          "<script>if(localStorage.theme=='light')document.documentElement.dataset.theme='light';"
-          "function toggleTheme(){var l=document.documentElement.dataset.theme!='light';"
-          "document.documentElement.dataset.theme=l?'light':'';localStorage.theme=l?'light':'dark'}</script><style>"
+          "<title>" + title + "</title><style>"
           ":root{--bg:#11151c;--fg:#e6e9ef;--muted:#9aa3b2;--panel:#1a2029;--line:#2c3440;--link:#2aa8ec}"
           "[data-theme=light]{--bg:#f4f6f9;--fg:#1b2330;--muted:#5b6575;--panel:#fff;--line:#cfd6e0;--link:#0b74b8}"
           "body{font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:16px}"
@@ -1769,8 +1771,23 @@ static String htmlHead(const String &title) {
           ".row input{width:auto}"
           ".card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-top:16px}"
           "a{color:var(--link)}</style></head><body><main>"
-          "<button class='theme' type='button' onclick='toggleTheme()'>Light / dark</button>";
+          "<form method='post' action='/theme'><button class='theme'>" +
+          String(cfg.lightTheme ? "Dark screen" : "Light screen") + "</button></form>";
   return html;
+}
+
+// Set by /theme so loop() repaints the screen in the new colours straight away.
+static volatile bool screenThemeChanged = false;
+
+static void handleTheme() {
+  cfg.lightTheme = !cfg.lightTheme;
+  prefs.begin("thermomaven", false);
+  prefs.putBool("light", cfg.lightTheme);
+  prefs.end();
+  screenThemeChanged = true;
+  String back = web.header("Referer");
+  web.sendHeader("Location", back.length() ? back : String("/"));
+  web.send(303);
 }
 
 static void handleRoot() {
@@ -2177,6 +2194,7 @@ static void handleScreenBmp() {
 static void startServices() {
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   web.on("/", handleRoot);
+  web.on("/theme", HTTP_POST, handleTheme);
   web.on("/settings", HTTP_POST, handleSettingsPost);
   web.on("/recalibrate", HTTP_POST, handleRecalibrate);
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);
@@ -2409,7 +2427,8 @@ void loop() {
                    floatChanged(snap.baseBattery, lastDrawn.baseBattery) ||
                    snap.cookState != lastDrawn.cookState || snap.haOk != lastDrawn.haOk;
     static uint32_t lastForced = 0;
-    bool forced = millis() - lastForced > 4000;
+    bool forced = millis() - lastForced > 4000 || screenThemeChanged;
+    screenThemeChanged = false;
     if (changed || forced) {
       drawCookScreen();
       lastDrawn = snap;

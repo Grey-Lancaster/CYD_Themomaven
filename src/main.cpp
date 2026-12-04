@@ -13,6 +13,7 @@
 // Assistant needed) is planned as a later addition, selectable from the settings page.
 
 #include <Arduino.h>
+#include <cstring>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -31,10 +32,22 @@
 #include <TFT_eSPI.h>
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
+#include <esp_heap_caps.h>
+#include <multi_heap.h>
+#include <mbedtls/platform.h>
+#include <esp_rom_sys.h>
 
-#define FW_VERSION "1.28"
+#define FW_VERSION "0.9"
 #define HOSTNAME "thermomaven"
+// cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
+// design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
+// panel, the cyd40 build uses the full native size and the layout below scales its
+// absolute pixel positions by H/240 (and targetBox by W/320 too) so it fills the screen.
+#ifdef BOARD_CYD40
+static const int W = 480, H = 320;
+#else
 static const int W = 320, H = 240;
+#endif
 
 #define C_BG 0x0000
 #define C_PANEL 0x2104
@@ -51,7 +64,13 @@ Preferences prefs;
 // ------------------------------------------------------------------ settings (NVS)
 struct Settings {
   bool flipped = false;        // screen turned 180 degrees
+  // true fixes a color quirk specific to the 2.8" board's ILI9341_2_DRIVER; the cyd40
+  // board's ST7796 panel doesn't have that quirk and looks inverted with it on.
+#ifdef BOARD_CYD40
+  bool invertColors = false;
+#else
   bool invertColors = true;
+#endif
   String haUrl = "http://homeassistant.local:8123";
   String haToken = "";
   String climateEntity = "climate.kitchen_thermomaven_g1_rmna_probe_1_control";
@@ -117,19 +136,28 @@ static void settingsSave() {
 static void applyRotation() { tft.setRotation(cfg.flipped ? 3 : 1); }
 static void applyInversion() { tft.invertDisplay(cfg.invertColors); }
 
-// ------------------------------------------------------------------ touch (bit-banged
-// XPT2046, same driver and 5-point affine calibration as CYD-OBD2 / CYD-PhotoFrame)
-#define XPT2046_IRQ 36
-#define XPT2046_MOSI 32
-#define XPT2046_MISO 39
-#define XPT2046_CLK 25
-#define XPT2046_CS 33
-
+// ------------------------------------------------------------------ touch
+// Same 5-point affine calibration either way (below); only the raw ADC read differs,
+// since the two boards wire the XPT2046 touch controller differently.
 struct RawTouch {
   uint16_t xRaw, yRaw, zRaw;
 };
 static float touchAff[6];
 static bool haveAff = false;
+#ifdef BOARD_CYD40
+// TFT_eSPI's own calibration data format (used instead of touchAff/fitAffine below --
+// see calibrateTouch()/touchXY() for why), matching CYD-PhotoFrame's cyd35 touch path.
+static uint16_t touchCalData[5];
+#endif
+
+#ifndef BOARD_CYD40
+// bit-banged XPT2046 on its own dedicated pins (not shared with the TFT's SPI bus),
+// same driver as CYD-OBD2 / CYD-PhotoFrame's 2.8" build.
+#define XPT2046_IRQ 36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK 25
+#define XPT2046_CS 33
 
 static void xptWrite(uint8_t cmd) {
   for (int i = 7; i >= 0; i--) {
@@ -193,6 +221,25 @@ static bool rawTouched(RawTouch &p) {
   return true;
 }
 
+#else
+// This board's XPT2046 shares the TFT's own SPI bus (a separate chip-select, not its own
+// dedicated pins) -- TFT_eSPI has built-in support for that wiring (enabled by the
+// TOUCH_CS build flag), so this uses its raw-read functions instead of bit-banging our
+// own. getTouchRaw() always returns true; getTouchRawZ() is the pressure check.
+static void xptBegin() {}  // TFT_eSPI's tft.init() already brings the shared SPI bus up
+
+static bool rawTouched(RawTouch &p) {
+  uint16_t z = tft.getTouchRawZ();
+  if (z < 400) return false;  // same threshold the dedicated-pin driver uses
+  uint16_t x, y;
+  tft.getTouchRaw(&x, &y);
+  p.xRaw = x;
+  p.yRaw = y;
+  p.zRaw = z;
+  return true;
+}
+#endif
+
 static bool solve3(const double A[3][3], const double b[3], double out[3]) {
   auto det = [](const double m[3][3]) {
     return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
@@ -251,6 +298,21 @@ static void showMessage(const char *title, const String &l1 = "", const String &
 }
 
 static void calibrateTouch() {
+#ifdef BOARD_CYD40
+  // Use TFT_eSPI's own built-in calibration instead of this function's custom 5-point
+  // affine fit below -- it draws its own corner arrow targets (not crosshairs) and
+  // handles the raw-ADC-to-pixel mapping internally via setTouch(), exactly matching
+  // CYD-PhotoFrame's working cyd35 touch path. Must run after applyRotation(), since
+  // the calibration it produces is tied to whatever rotation is active when it runs.
+  showMessage("Touch calibration", "Touch each corner target as it appears");
+  delay(1200);
+  tft.calibrateTouch(touchCalData, TFT_MAGENTA, TFT_BLACK, 15);
+  prefs.begin("thermomaven", false);
+  prefs.putBytes("touchCal", touchCalData, sizeof(touchCalData));
+  prefs.end();
+  haveAff = true;
+  return;
+#endif
   const int inset = 30;
   const int tx[5] = {inset, W - inset, W - inset, inset, W / 2};
   const int ty[5] = {inset, inset, H - inset, H - inset, H / 2};
@@ -306,6 +368,16 @@ static void calibrateTouch() {
 }
 
 static bool touchXY(int &x, int &y) {
+#ifdef BOARD_CYD40
+  // tft.getTouch() applies the calibration from tft.setTouch()/calibrateTouch() above,
+  // already in the current rotation's pixel space (0..W-1, 0..H-1) -- no separate
+  // flip/affine math needed, matching CYD-PhotoFrame's touchReadXY() for this wiring.
+  uint16_t ux, uy;
+  if (!tft.getTouch(&ux, &uy, 300)) return false;
+  x = constrain((int)ux, 0, W - 1);
+  y = constrain((int)uy, 0, H - 1);
+  return true;
+#endif
   RawTouch p;
   if (!rawTouched(p)) return false;
   if (haveAff) {
@@ -324,26 +396,20 @@ static bool touchXY(int &x, int &y) {
   return true;
 }
 
-// True once per press (on the finger going down).
-static bool getTap(int &x, int &y) {
-  static uint32_t lastPoll = 0, lastDown = 0;
-  static bool isDown = false;
-  if (millis() - lastPoll < 20) return false;
-  lastPoll = millis();
-  int tx, ty;
-  bool down = touchXY(tx, ty);
-  if (down) lastDown = millis();
-  bool nowDown = millis() - lastDown < 150;
-  bool tap = down && !isDown;
-  isDown = nowDown;
-  if (tap) { x = tx; y = ty; }
-  return tap;
-}
-
 // Loads the affine calibration saved under our own namespace, or -- the first time
 // this firmware runs on a board that was running CYD-OBD2 -- imports its calibration
 // so the board does not need to be recalibrated just because the firmware changed.
 static void loadTouchAff() {
+#ifdef BOARD_CYD40
+  // Separate NVS key/format from the "aff" blob below -- this board uses TFT_eSPI's own
+  // calibration data (5 uint16_t), not this file's custom 6-float affine fit, and the
+  // CYD-OBD2 import below doesn't apply to it either (that project doesn't run on cyd40).
+  prefs.begin("thermomaven", true);
+  haveAff = prefs.getBytes("touchCal", touchCalData, sizeof(touchCalData)) == sizeof(touchCalData);
+  prefs.end();
+  if (haveAff) tft.setTouch(touchCalData);
+  return;
+#endif
   prefs.begin("thermomaven", true);
   haveAff = prefs.getBytes("aff", touchAff, sizeof(touchAff)) == sizeof(touchAff);
   prefs.end();
@@ -359,6 +425,22 @@ static void loadTouchAff() {
       Serial.println("Touch calibration imported from CYD-OBD2's saved data");
     }
   }
+}
+
+// True once per press (on the finger going down).
+static bool getTap(int &x, int &y) {
+  static uint32_t lastPoll = 0, lastDown = 0;
+  static bool isDown = false;
+  if (millis() - lastPoll < 20) return false;
+  lastPoll = millis();
+  int tx, ty;
+  bool down = touchXY(tx, ty);
+  if (down) lastDown = millis();
+  bool nowDown = millis() - lastDown < 150;
+  bool tap = down && !isDown;
+  isDown = nowDown;
+  if (tap) { x = tx; y = ty; }
+  return tap;
 }
 
 // ------------------------------------------------------------------ buttons
@@ -530,13 +612,42 @@ static void haPoll() {
 }
 
 static void tmPoll();  // defined below, in the standalone (ThermoMaven cloud) section
+static void tmPump();
+static bool tmServiceSetTarget();
+static bool tmIsLive();
+
+static TaskHandle_t haPollTaskHandle = nullptr;
 
 // Runs on the other core so a slow or hung HA/cloud request never blocks touch/display.
 static void haPollTask(void *) {
+  uint32_t lastPoll = 0;
+  bool first = true;
   for (;;) {
-    if (cfg.tmMode == "standalone") tmPoll();
-    else haPoll();
-    vTaskDelay(pdMS_TO_TICKS(4000));
+    if (cfg.tmMode == "standalone") {
+      // The login/connect state machine only needs the 4s cadence, but incoming MQTT
+      // data has to be drained continuously: unread TCP data keeps holding the WiFi
+      // driver's RX buffers, and once they're all held the radio drops every incoming
+      // frame (ARP and ping included) -- the board went deaf whenever messages arrived
+      // faster than one per 4s, and the keepalive reply stuck behind that backlog
+      // eventually timed the connection out.
+      if (tmServiceSetTarget()) first = true;  // MQTT was dropped for it: reconnect now
+      // Until live readings are flowing, step through the setup (wait for NTP, login,
+      // device lookup, cert info, connect) once a second instead of one step per 4s --
+      // that alone was adding ~15s before the first connect attempt after boot.
+      // Only while each step is succeeding -- a real failure (bad password, cloud down)
+      // goes back to the 4s pace rather than retrying against the server every second.
+      bool fast = !tmIsLive() && cook.haOk;
+      if (first || millis() - lastPoll >= (fast ? 1000u : 4000u)) {
+        first = false;
+        lastPoll = millis();
+        tmPoll();
+      }
+      tmPump();
+      vTaskDelay(pdMS_TO_TICKS(20));
+    } else {
+      haPoll();
+      vTaskDelay(pdMS_TO_TICKS(4000));
+    }
   }
 }
 
@@ -590,6 +701,101 @@ static bool haSetTarget(float newTemp) {
 #define TM_MQTT_BROKER_EU "a2ubmaqm3a642j-ats.iot.eu-central-1.amazonaws.com"
 #define TM_MQTT_PORT 8883
 
+// The TLS handshake (mbedTLS, via WiFiClientSecure) needs a large *contiguous* heap
+// block -- the precompiled Arduino-ESP32 core this project builds against fixes its SSL
+// record buffers at 16KB in + 16KB out (CONFIG_MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH is off
+// in that prebuilt sdkconfig, and changing it would mean rebuilding the whole framework
+// from source), plus more for X.509 cert parsing and the RSA private-key operation
+// itself. This board has no PSRAM, and measured live on real hardware, the *shared*
+// general-purpose heap's largest free block settles down to ~45KB within seconds of the
+// very first HTTPS call this firmware ever makes (confirmed via max_alloc_heap in
+// /debug/tmstatus) and stays there -- not a problem that creeps up over hours, just
+// permanently too small for a mutual-TLS client-cert handshake once *anything* else has
+// touched that heap. See tmTlsPoolInit() below for the actual fix.
+#define TM_FRAGMENTED_RESTART_AFTER_MS (3UL * 60UL * 1000UL)
+
+// Fix: give mbedTLS its own private heap, carved out of whatever's left of the general
+// heap once this firmware's other fixed, one-time-only consumers (WiFi, the web server,
+// LVGL, and -- the one that actually matters here -- haPollTask's own 32KB stack) have
+// already taken theirs. A plain malloc() for the pool itself still comes from the shared
+// heap, but multi_heap_register() then turns that block into its own independent heap
+// instance that nothing else can ever allocate from or fragment afterwards --
+// mbedtls_calloc/mbedtls_free are redirected to it, so every TLS session (the ThermoMaven
+// REST login/device calls and the MQTT mutual-TLS handshake alike) draws from this
+// private pool from then on, no matter how fragmented the general heap gets later from
+// web-server strings or JSON parsing.
+//
+// Sized dynamically (see tmTlsPoolInit()'s caller in setup()) rather than to a fixed
+// number, and carved out *after* haPollTask exists, not before: this board's single
+// largest contiguous free block tops out around 70-80KB fresh after boot, and
+// haPollTask's own stack needs 32KB of that (it's sized that large because the mbedTLS
+// handshake itself needs the stack space -- a smaller one crashes, see the comment at its
+// xTaskCreatePinnedToCore call). Reserving a fixed 80KB pool *before* that stack existed
+// was tried first and starved it instead -- confirmed on real hardware via
+// xTaskCreatePinnedToCore returning errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY, which silently
+// stopped standalone mode from ever polling at all, no crash or error message in sight.
+// Letting the task claim its stack first and only then handing mbedTLS whatever's left
+// avoids that fight entirely, and -- also confirmed live -- a request of exactly what's
+// available (not a round number guessed in advance) is what a mutual-TLS handshake
+// actually needs on this board: the same ~45KB left over after the task's stack, when it
+// was still part of the fragmented general heap and had to share with the ThermoMaven
+// REST calls' own buffers along the way, was not enough; the same amount, in its own
+// pool where literally nothing else can land in the middle of it, is.
+// tmTlsPoolFree()/tmTlsPoolMinFree() (exposed via /debug/tmstatus as tls_pool_*) show the
+// real low-water mark on live hardware, in case this ever needs revisiting.
+//
+// mbedtls_platform_set_calloc_free() is process-wide, so this pool also serves every
+// *other* mbedTLS user -- notably the WiFi driver's own WPA2 supplicant
+// (CONFIG_WPA_MBEDTLS_CRYPTO=y), which runs on the WiFi task and needs mbedTLS memory for
+// key handshakes, including the router's periodic group-key rekeys. Hence:
+//  - a lock, since the WiFi task can preempt the poll task mid-allocation;
+//  - a fallback to the general heap when the pool can't satisfy a request. Without it, a
+//    rekey arriving while MQTT holds most of the pool failed, the board could no longer
+//    decrypt broadcast frames (ARP included), and it dropped off the network while WiFi
+//    still reported "connected".
+static multi_heap_handle_t tmTlsHeap = nullptr;
+static size_t tmTlsHeapBytes = 0;
+static uint8_t *tmTlsBlock = nullptr;
+static portMUX_TYPE tmTlsMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t tmTlsFallbackAllocs = 0;
+
+static void *tmTlsCalloc(size_t n, size_t size) {
+  if (n != 0 && size > SIZE_MAX / n) return nullptr;  // overflow guard, mirrors libc calloc()
+  size_t total = n * size;
+  void *p = multi_heap_malloc(tmTlsHeap, total);  // locks internally via tmTlsMux
+  if (p) {
+    memset(p, 0, total);
+    return p;
+  }
+  tmTlsFallbackAllocs++;
+  return heap_caps_calloc(n, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+static void tmTlsFree(void *p) {
+  if (!p) return;
+  if ((uint8_t *)p >= tmTlsBlock && (uint8_t *)p < tmTlsBlock + tmTlsHeapBytes) multi_heap_free(tmTlsHeap, p);
+  else heap_caps_free(p);
+}
+
+// A fixed size, not "whatever's left": WiFi/lwIP allocate their RX/TX buffers from the
+// same byte-addressable RAM at runtime, and starving them makes the board drop off the
+// network. NB: MALLOC_CAP_INTERNAL also counts IRAM (32-bit access only, unusable for any
+// of this), which is why sizing the pool from its largest block once left ~7KB of real RAM.
+static void tmTlsPoolInit(size_t bytes) {
+  void *block = heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  if (!block) return;  // leaves tmTlsHeap null -- mbedtls keeps its default allocator
+  tmTlsHeapBytes = bytes;
+  tmTlsHeap = multi_heap_register(block, tmTlsHeapBytes);
+  if (!tmTlsHeap) { free(block); tmTlsHeapBytes = 0; return; }
+  multi_heap_set_lock(tmTlsHeap, &tmTlsMux);
+  tmTlsBlock = (uint8_t *)block;
+  // Anything mbedTLS allocated *before* this point (e.g. the WiFi supplicant's state from
+  // the initial connection) came from the general heap; tmTlsFree() routes those frees
+  // back there by address, so switching allocators mid-flight is safe.
+  mbedtls_platform_set_calloc_free(tmTlsCalloc, tmTlsFree);
+}
+static size_t tmTlsPoolFree() { return tmTlsHeap ? multi_heap_free_size(tmTlsHeap) : 0; }
+static size_t tmTlsPoolMinFree() { return tmTlsHeap ? multi_heap_minimum_free_size(tmTlsHeap) : 0; }
+
 // Amazon Root CA 1 (https://www.amazontrust.com/repository/AmazonRootCA1.pem) -- public,
 // used to verify the broker's identity. Not secret, unlike the client cert/key below.
 static const char *TM_AWS_ROOT_CA =
@@ -620,6 +826,9 @@ struct TmState {
   bool mqttReady = false;   // subscribed to this device's own topic, ready for status pushes
   String token, userId, deviceId, deviceModel;
   String mqttClientId, userSubTopic, pubTopic;
+  // The running cook, as last seen in a status report -- a target change has to quote
+  // these back (same cookUuid and startClient) or the device treats it as a new cook.
+  String probeColor, cookUuid, cookingMode, startClient;
 };
 static TmState tm;
 static String tmDeviceSn;  // random per-boot, mirrors the HA integration's device_sn
@@ -635,7 +844,15 @@ static String tmLastErr;
 RTC_NOINIT_ATTR static char tmStage[40];
 static char tmStageAtBoot[40];
 static int tmLastResetReason = -1;
-static void tmSetStage(const char *s) { strlcpy(tmStage, s, sizeof(tmStage)); }
+static void tmSetStage(const char *s) {
+  strlcpy(tmStage, s, sizeof(tmStage));
+  // Timestamped trace of the slow/rare steps (logins, handshakes, reconnects), so a
+  // network dropout seen from outside can be lined up against what the poll task was
+  // doing. The steady-state stages repeat every poll tick and would drown it out.
+  if (strcmp(s, "poll:mqttLoop") && strcmp(s, "poll:waitingForReady") && strcmp(s, "poll:idle") &&
+      strncmp(s, "callback:", 9))
+    Serial.printf("[%lu] tm stage: %s\n", (unsigned long)millis(), s);
+}
 
 static bool tmIsEuropeanRegion(const String &region) {
   static const char *eu[] = {"AT", "BE", "BG", "CH", "CZ", "DE", "DK", "ES", "FI", "FR", "HU", "IE",
@@ -845,17 +1062,34 @@ static bool tmFetchMqttClientInfo() {
 // core 0). Handles the two message types the HA integration's source documents:
 // "user:device:list" (learns this device's own topic to subscribe to) and
 // "*status:report*" (the actual probe data).
+static uint32_t tmMsgCount = 0, tmLastMsgMs = 0;
+static unsigned tmMaxMsgLen = 0;
+static char tmLastMsgType[48] = "";
+static char tmLastReceipt[120] = "";
+// Live readings are arriving (the device reports every couple of seconds while online).
+static bool tmIsLive() { return tmLastMsgMs != 0 && millis() - tmLastMsgMs < 20000; }
+
 static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int length) {
   tmSetStage("callback:parse");
+  tmMsgCount++;
+  tmLastMsgMs = millis();
+  if (length > tmMaxMsgLen) tmMaxMsgLen = length;
   JsonDocument doc;
-  if (deserializeJson(doc, payload, length)) return;
+  if (deserializeJson(doc, payload, length)) {
+    strlcpy(tmLastMsgType, "(bad json)", sizeof(tmLastMsgType));
+    return;
+  }
   String cmdType = doc["cmdType"].as<String>();
+  strlcpy(tmLastMsgType, cmdType.c_str(), sizeof(tmLastMsgType));
 
   if (cmdType == "user:device:list") {
     tmSetStage("callback:deviceList");
     xSemaphoreTake(stateMutex, portMAX_DELAY);
     String wantId = tm.deviceId;
     xSemaphoreGive(stateMutex);
+    Serial.printf("device list: want deviceId=%s, got:", wantId.c_str());
+    for (JsonObject dev : doc["cmdData"]["devices"].as<JsonArray>()) Serial.printf(" %s", dev["deviceId"].as<String>().c_str());
+    Serial.printf(" (len=%u)\n", length);
     for (JsonObject dev : doc["cmdData"]["devices"].as<JsonArray>()) {
       if (dev["deviceId"].as<String>() != wantId) continue;
       JsonArray pubTopics = dev["pubTopics"].as<JsonArray>();
@@ -880,6 +1114,14 @@ static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int lengt
     return;
   }
 
+  if (cmdType.indexOf("cmd:receipt") >= 0) {
+    JsonObject cd = doc["cmdData"];
+    snprintf(tmLastReceipt, sizeof(tmLastReceipt), "%s %s result=%s cmdError=%d", cd["cmdType"] | "?", cd["cmdId"] | "?",
+             cd["executeResult"] | "?", cd["cmdError"] | -1);
+    Serial.printf("[%lu] command receipt: %s\n", (unsigned long)millis(), tmLastReceipt);
+    return;
+  }
+
   if (cmdType.indexOf("status:report") >= 0) {
     tmSetStage("callback:statusReport");
     JsonObject cmdData = doc["cmdData"];
@@ -897,8 +1139,18 @@ static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int lengt
       target = setParams[0]["setTemperature"].as<float>() / 10.0f;
     String cookState = p0["cookingState"].as<String>();
     float remaining = p0["curRemainedSec"].isNull() ? NAN : p0["curRemainedSec"].as<float>();
+    String probeColor = p0["probeColor"] | "";
+    String cookUuid = p0["cookUuid"] | "";
+    String cookingMode = p0["cookingMode"] | "";
+    String startClient = p0["startClient"] | "";
 
     xSemaphoreTake(stateMutex, portMAX_DELAY);
+    if (probeColor.length()) tm.probeColor = probeColor;
+    // A docked probe drops cookUuid from the report: that means no cook is running, so
+    // forget the old one rather than mutate a cook that's already over.
+    tm.cookUuid = cookUuid;
+    tm.cookingMode = cookingMode;
+    tm.startClient = startClient;
     cook.current = current;
     cook.grill = grill;
     cook.target = target;
@@ -911,9 +1163,9 @@ static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int lengt
 }
 
 // Brings the MQTT connection up: TLS identity (once), connect, subscribe to the
-// per-user topic. tmPoll() takes it from here -- nudging the REST API into making the
-// broker push this device's own topic (needed before anything useful arrives) happens
-// there, as a retried step, since that nudge is sometimes lost to a transient hiccup.
+// per-user topic. That subscription is what makes the broker push this device's own
+// topic (via a "user:device:list" message) -- tmPoll()'s !mqttReady branch just waits
+// for it, retrying the whole connection if it doesn't show up in a reasonable time.
 static bool tmMqttConnect() {
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   String region = cfg.tmRegion;
@@ -943,12 +1195,28 @@ static bool tmMqttConnect() {
   }
   const char *broker = tmIsEuropeanRegion(region) ? TM_MQTT_BROKER_EU : TM_MQTT_BROKER_US;
   tmMqtt.setServer(broker, TM_MQTT_PORT);
+  // PubSubClient's default keepalive is 15s -- shorter than AWS IoT Core's own 30s
+  // minimum, so AWS silently overrides it anyway, and 15s leaves little slack if our
+  // own loop() call is ever briefly delayed by something else on this task. A longer
+  // keepalive means fewer pings and a wider margin before a drop looks like a timeout,
+  // so the connection should need this (fragmentation-prone) reconnect path less often.
+  tmMqtt.setKeepAlive(60);
+  // How long connect() waits for CONNACK (and any later read). The default 15s made the
+  // first attempt after boot, which never gets a CONNACK, cost 16.5s before the retry
+  // that works; a healthy CONNACK arrives within ~2s now that RAM isn't starved.
+  tmMqtt.setSocketTimeout(5);
+  // Bounds the TLS socket's TCP connect and each blocking write (default 30s). A write to
+  // a half-dead socket otherwise blocks for that long while holding tmMqttMutex, stalling
+  // every web request that needs it. NB: this core's WiFiClientSecure::setTimeout() takes
+  // *seconds* -- passing milliseconds silently sets a timeout of hours.
+  tmTlsClient.setTimeout(10);
   // Force a clean socket/TLS context before every attempt, not just the first -- a
   // reconnect after the first connection later drops hit a low-level TLS error here
   // that a fresh .stop() clears up (the client's internal state apparently isn't fully
   // reset by a plain connect() alone after a prior session).
   tmTlsClient.stop();
   tmSetStage("mqttConnect:connect");
+  uint32_t connectStartMs = millis();
   bool connected = tmMqtt.connect(clientId.c_str());
   tmSetStage("mqttConnect:connected");
   if (connected) tmMqtt.subscribe(userSubTopic.c_str());
@@ -957,15 +1225,64 @@ static bool tmMqttConnect() {
   tmTlsClient.lastError(tlsErr, sizeof(tlsErr));
   xSemaphoreGive(tmMqttMutex);
   if (!connected) {
-    tmLastErr = "MQTT connect failed, state=" + String(mqttState) + ", tls=" + String(tlsErr);
+    tmLastErr = "MQTT connect failed, state=" + String(mqttState) + ", tls=" + String(tlsErr) +
+                ", tls_pool_free=" + String((unsigned)tmTlsPoolFree()) + "/" + String((unsigned)tmTlsHeapBytes);
+    Serial.printf("[%lu] %s (after %lums)\n", (unsigned long)millis(), tmLastErr.c_str(),
+                  (unsigned long)(millis() - connectStartMs));
     return false;
   }
   return true;
 }
 
+// Belt-and-suspenders fallback on top of the dedicated TLS pool above: if the pool's own
+// free space is ever driven down for real (e.g. a connection attempt that panics or
+// leaves a session half-torn-down instead of cleanly erroring out, so its allocations
+// never get freed) and MQTT stays disconnected because of it, restart cleanly rather
+// than let tmPoll() retry forever against a pool that isn't going to recover on its own.
+// WiFi credentials, the ThermoMaven login token and NVS settings all survive a reboot.
+// Gated on both signals together so a plain WiFi/internet outage -- which doesn't by
+// itself use up the TLS pool -- doesn't also trigger a reboot; it just keeps retrying
+// for as long as it takes once the network's actually back.
+static uint32_t tmLastMqttConnectedMs = 0;
+
+static void tmFragmentationWatchdog(bool mqttConnected) {
+  uint32_t now = millis();
+  if (mqttConnected) {
+    tmLastMqttConnectedMs = now;
+    return;
+  }
+  if (tmLastMqttConnectedMs == 0) tmLastMqttConnectedMs = now;  // start the clock from here, not from boot
+  if (now - tmLastMqttConnectedMs < TM_FRAGMENTED_RESTART_AFTER_MS) return;
+  if (tmTlsPoolFree() >= tmTlsHeapBytes / 2) return;  // still over half the pool free -- keep trying
+  tmSetStage("watchdog:restartFragmented");
+  Serial.printf("ThermoMaven: restarting -- TLS pool exhausted (free=%u/%u) after %lus without MQTT\n",
+                (unsigned)tmTlsPoolFree(), (unsigned)tmTlsHeapBytes, (unsigned long)((now - tmLastMqttConnectedMs) / 1000));
+  delay(200);  // let the serial line above actually flush before the reset
+  ESP.restart();
+}
+
 // Logs in, finds the device, brings MQTT up, then just pumps it -- once mqttReady is
 // set (by tmMqttMessageCallback, after a device-list push arrives), status:report
 // messages update `cook` directly from the callback, same as HA mode's poll does.
+// How long tmPoll() has been waiting, this connection, for the broker's own
+// "user:device:list" push after a successful MQTT connect -- reset to 0 whenever that
+// wait isn't in progress (not connected yet, or already ready), so a wait that
+// actually starts fresh each connection never inherits a stale deadline from one that
+// resolved or dropped long ago.
+static uint32_t tmReadyWaitStartMs = 0;
+
+// PubSubClient::loop() handles at most one incoming packet per call, so keep calling it
+// while there's more buffered (capped, so one flood can't hold the mutex for long).
+static void tmPump() {
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  if (tmMqtt.connected()) {
+    for (int i = 0; i < 16; i++) {
+      if (!tmMqtt.loop() || !tmTlsClient.available()) break;
+    }
+  }
+  xSemaphoreGive(tmMqttMutex);
+}
+
 static void tmPoll() {
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   bool loggedIn = tm.loggedIn, haveDevice = tm.haveDevice, mqttReady = tm.mqttReady;
@@ -979,8 +1296,17 @@ static void tmPoll() {
   }
   xSemaphoreGive(tmMqttMutex);
 
+  // Only arms once we're actually at the point where MQTT *should* be connected (we have
+  // a client id, i.e. past login/device-discovery) -- otherwise "no account configured
+  // yet" would itself look like a stuck disconnect and reboot-loop the device.
+  if (clientId.length() > 0) tmFragmentationWatchdog(mqttConnected);
+
   bool ok;
-  if (!loggedIn) {
+  char tsProbe[24];
+  if (!loggedIn && !tmEpochMs(tsProbe, sizeof(tsProbe))) {
+    tmSetStage("poll:waitingForClock");  // request signing needs NTP time; not a failure
+    ok = true;
+  } else if (!loggedIn) {
     tmSetStage("poll:login");
     ok = tmLogin();
   } else if (!haveDevice) {
@@ -990,35 +1316,68 @@ static void tmPoll() {
     tmSetStage("poll:fetchMqttClientInfo");
     ok = tmFetchMqttClientInfo();
   } else if (!mqttConnected) {
+    tmReadyWaitStartMs = 0;  // not connected, so not waiting on a ready-push either
     // A full TLS handshake (RSA private-key op especially) needs a sizeable *contiguous*
     // heap block -- retrying every 4s left too little time for the allocator to settle
     // between attempts and a reconnect started failing on heap fragmentation rather than
     // a real connectivity problem. Back off between attempts instead of hammering it.
+    // The first attempt after boot reliably gets no CONNACK (the retry right after it
+    // connects in ~2s), so the first few retries go out straight away; only a run of
+    // failures -- a real outage -- falls back to the slow 15s pace.
     static uint32_t lastConnectAttempt = 0;
-    if (millis() - lastConnectAttempt > 15000) {
-      lastConnectAttempt = millis();
-      tmSetStage("poll:mqttConnect");
-      ok = tmMqttConnect();
+    static int connectFailStreak = 0;
+    uint32_t backoffMs = connectFailStreak < 3 ? 1000 : 15000;
+    if (lastConnectAttempt == 0 || millis() - lastConnectAttempt > backoffMs) {
+      // Normally always true now that TLS has its own dedicated pool (see
+      // tmTlsPoolInit()) -- this just guards the one case where something upstream (a
+      // half-torn-down prior session) has already eaten into it, so a doomed handshake
+      // isn't started for nothing. Leaves lastConnectAttempt alone so this re-checks
+      // every poll tick instead of waiting another 15s once the pool frees back up.
+      if (tmTlsPoolFree() < tmTlsHeapBytes / 2) {
+        tmSetStage("poll:mqttConnect:waitingForHeap");
+        tmLastErr = "TLS pool low (free=" + String((unsigned)tmTlsPoolFree()) + "/" + String((unsigned)tmTlsHeapBytes) +
+                    ") -- waiting for it to free up";
+        ok = true;
+      } else {
+        tmSetStage("poll:mqttConnect");
+        ok = tmMqttConnect();
+        connectFailStreak = ok ? 0 : connectFailStreak + 1;
+        lastConnectAttempt = millis();  // from the end of the attempt, however long it took
+      }
     } else {
       ok = true;  // backing off, not actually failing
     }
   } else if (!mqttReady) {
-    // Connected, but no "user:device:list" push seen yet -- nudging the broker via this
-    // REST call is what makes it send one. This REST call needs its own TLS session
-    // alongside the MQTT one that's already open, and in testing the two competing for
-    // TLS memory made the REST call fail almost every time at a 5s interval -- spacing
-    // it out gives whichever one just finished (MQTT handshake or a prior failed
-    // attempt) more room to fully release its buffers first.
-    static uint32_t lastSyncTrigger = 0;
-    if (millis() - lastSyncTrigger > 20000) {
-      lastSyncTrigger = millis();
-      tmSetStage("poll:syncTrigger");
-      ok = tmFetchDevices();
+    // Per ThermoMaven's own protocol (confirmed against djiesr/ThermoMaven-ha and
+    // kingchddg901/ha-thermomaven, both of which just subscribe and wait): the broker
+    // pushes "user:device:list" on its own once this client subscribes to its per-user
+    // topic, which tmMqttConnect() already did at connect time -- no REST call needed.
+    // An earlier version of this code "nudged" the broker with a second, independent
+    // REST TLS session running alongside the resident MQTT one, which required
+    // squeezing the dedicated TLS pool's headroom down so far that WiFi/LWIP's own
+    // (general-heap) allocations started failing and the board dropped off the network
+    // entirely. If the push hasn't arrived after a generous wait, the most likely cause
+    // is a dropped/lost SUBACK or publish, not a broker that needs asking twice -- so
+    // just disconnect and let the normal reconnect path (which re-subscribes) try again,
+    // rather than ever opening a second TLS session on top of this one.
+    if (tmReadyWaitStartMs == 0) tmReadyWaitStartMs = millis();
+    // Only a connection that has delivered *nothing* is presumed broken -- status reports
+    // can arrive on the per-user topic without the device-list push, and killing a
+    // connection that's delivering live readings just blanks the screen for nothing.
+    bool heardSinceWaitStart = tmLastMsgMs != 0 && (int32_t)(tmLastMsgMs - tmReadyWaitStartMs) >= 0;
+    if (!heardSinceWaitStart && millis() - tmReadyWaitStartMs > 45000) {
+      tmSetStage("poll:readyTimeout:reconnecting");
+      xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+      tmMqtt.disconnect();
+      xSemaphoreGive(tmMqttMutex);
+      tmReadyWaitStartMs = 0;
+      ok = true;
     } else {
       tmSetStage("poll:waitingForReady");
-      ok = true;  // waiting on the broker, not actually failing
+      ok = true;  // waiting on the broker's own push, not actually failing
     }
   } else {
+    tmReadyWaitStartMs = 0;  // ready (or not yet past login/device/client-id) -- nothing to wait on
     tmSetStage("poll:idle");
     ok = true;
   }
@@ -1028,46 +1387,111 @@ static void tmPoll() {
   xSemaphoreGive(stateMutex);
 }
 
+// Target changes go through the signed REST endpoint app/command/send, the same write
+// path the official app uses (per kingchddg901/ha-thermomaven's PROTOCOL.md); a REST 200
+// only means the server queued it, the device's own "device:cmd:receipt" arrives later
+// over MQTT. There's only RAM for one TLS session at a time, so the poll task (which owns
+// the MQTT one) drops MQTT, sends the command, and lets tmPoll() reconnect right after --
+// the screen just misses a few seconds of readings. The UI/web side only queues the
+// request and waits for the poll task's answer.
+static volatile bool tmSetPending = false;
+static volatile float tmSetPendingTemp = 0;
+static volatile bool tmSetResultOk = false;
+static SemaphoreHandle_t tmSetDone = nullptr;
+static String tmSetResult;  // written by the poll task before it gives tmSetDone
+
+// Runs on the poll task only.
+static void tmExecuteSetTarget(float newTemp) {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  String deviceId = tm.deviceId, deviceModel = tm.deviceModel;
+  String probeColor = tm.probeColor, cookUuid = tm.cookUuid, cookingMode = tm.cookingMode, startClient = tm.startClient;
+  xSemaphoreGive(stateMutex);
+  tmSetResultOk = false;
+  if (deviceId.length() == 0 || deviceModel.length() == 0) { tmSetResult = "No ThermoMaven device found yet"; return; }
+
+  // Reusing the running cook's uuid (and its startClient) changes that cook's target;
+  // with no cook running, a fresh uuid starts a new manual cook at this target.
+  bool mutating = cookUuid.length() > 0;
+  JsonDocument doc;
+  doc["deviceId"] = deviceId;
+  doc["deviceType"] = "thermometer";
+  doc["cmdType"] = deviceModel + ":cooking:action";
+  doc["cmdId"] = tmNonce();
+  JsonObject cd = doc["cmdData"].to<JsonObject>();
+  cd["probeColor"] = probeColor.length() ? probeColor : String("probe1");
+  cd["cookingAction"] = 1;  // START -- also how a running cook's target is changed
+  cd["cookingMode"] = mutating && cookingMode.length() ? cookingMode : String("manual");
+  cd["cookUuid"] = mutating ? cookUuid : tmNonce();
+  String client = mutating && startClient.length() ? startClient : String("android");
+  cd["startClient"] = client;
+  cd["setParams"][0]["setTemperature"] = (int)lround(newTemp * 10);  // tenths of a degree F
+  if (client == "device") {
+    cd["cookingData"] = nullptr;  // what the app sends when changing a cook started on the base
+  } else {
+    JsonObject data = cd["cookingData"].to<JsonObject>();
+    data["dataType"] = "manual";
+    data["dataId"] = "";
+    data["dataName"] = "Manual cook";
+    data["dataImgUrl"] = "";
+  }
+  String body;
+  serializeJson(doc, body);
+
+  tmSetStage("setTarget:dropMqtt");
+  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
+  tmMqtt.disconnect();
+  tmTlsClient.stop();
+  xSemaphoreGive(tmMqttMutex);
+
+  tmSetStage("setTarget:post");
+  Serial.printf("[%lu] set target: %s\n", (unsigned long)millis(), body.c_str());
+  HTTPClient http;
+  if (!http.begin(tmApiBase() + "/app/command/send")) { tmSetResult = "http.begin() failed"; return; }
+  if (!tmAddAuthHeaders(http, body)) { http.end(); tmSetResult = tmLastErr; return; }
+  http.setTimeout(8000);
+  int code = http.POST(body);
+  String resp = code > 0 ? http.getString() : http.errorToString(code);
+  http.end();
+  Serial.printf("[%lu] set target -> HTTP %d: %s\n", (unsigned long)millis(), code, resp.c_str());
+  tmSetStage("setTarget:done");
+  if (code != 200) { tmSetResult = "HTTP " + String(code) + ": " + resp; return; }
+  JsonDocument r;
+  if (deserializeJson(r, resp)) { tmSetResult = "bad JSON: " + resp; return; }
+  if (String(r["code"] | "") != "0") { tmSetResult = String(r["msg"] | "") + " (" + resp + ")"; return; }
+  tmSetResultOk = true;
+  tmSetResult = mutating ? "target sent" : "new cook started";
+}
+
+// Poll-task side: runs a queued request, if any. Returns true if it did.
+static bool tmServiceSetTarget() {
+  if (!tmSetPending) return false;
+  tmExecuteSetTarget(tmSetPendingTemp);
+  tmSetPending = false;
+  if (tmSetDone) xSemaphoreGive(tmSetDone);
+  return true;
+}
+
+// Called from the UI/web side (core 1). Blocks until the poll task has sent the command.
 static bool tmSetTarget(float newTemp) {
   lastSetCode = 0;
-  xSemaphoreTake(stateMutex, portMAX_DELAY);
-  String pubTopic = tm.pubTopic, deviceId = tm.deviceId, deviceModel = tm.deviceModel, userId = tm.userId;
-  bool mqttReady = tm.mqttReady;
-  xSemaphoreGive(stateMutex);
-  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
-  bool mqttConnected = tmMqtt.connected();
-  xSemaphoreGive(tmMqttMutex);
-  bool ready = mqttReady && mqttConnected;
-  if (!ready || pubTopic.length() == 0) {
-    lastSetResp = "Not connected to the ThermoMaven cloud yet -- try again in a few seconds.";
+  if (!tmSetDone) tmSetDone = xSemaphoreCreateBinary();
+  xSemaphoreTake(tmSetDone, 0);  // clear a stale give from an earlier timed-out request
+  tmSetPendingTemp = newTemp;
+  tmSetPending = true;
+  if (xSemaphoreTake(tmSetDone, pdMS_TO_TICKS(30000)) != pdTRUE) {
+    lastSetResp = "timed out waiting for the cloud";
     return false;
   }
-  JsonDocument doc;
-  JsonObject cmdData = doc["cmdData"].to<JsonObject>();
-  cmdData["probeColor"] = "bright";  // this G1 has a single probe, which is always "bright"
-  cmdData["cookingAction"] = 3;      // 3 = modify settings (vs. 1 = start, 2 = stop)
-  JsonArray setParams = cmdData["setParams"].to<JsonArray>();
-  JsonObject sp0 = setParams.add<JsonObject>();
-  sp0["setTemperature"] = (int)lround(newTemp * 10);  // tenths of a degree F
-  doc["cmdType"] = "WT:probe:control";
-  doc["cmdId"] = tmNonce();
-  doc["deviceId"] = deviceId;
-  doc["deviceType"] = deviceModel;
-  doc["userId"] = userId;
-  doc["appVersion"] = "1804";
-  String payload;
-  serializeJson(doc, payload);
-  xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
-  bool ok = tmMqtt.publish(pubTopic.c_str(), payload.c_str());
-  int mqttState = tmMqtt.state();
-  xSemaphoreGive(tmMqttMutex);
-  lastSetCode = ok ? 200 : 0;
-  lastSetResp = ok ? "published" : "MQTT publish failed, state=" + String(mqttState);
-  return ok;
+  lastSetResp = tmSetResult;
+  lastSetCode = tmSetResultOk ? 200 : 0;
+  return tmSetResultOk;
 }
 
 // ------------------------------------------------------------------ cook screen + keypad
-static const Btn targetBox = {90, 112, 140, 44};
+// Scaled from the original 320x240 design (90,112,140,44) so cyd40's bigger 480x320
+// panel gets a proportionally bigger, correctly centered target box instead of a
+// small one sized for the smaller screen.
+static const Btn targetBox = {90 * W / 320, 112 * H / 240, 140 * W / 320, 44 * H / 240};
 static bool keypadOpen = false;
 static String keypadEntry;
 static Btn kpKeys[12];
@@ -1077,7 +1501,7 @@ static Btn kpCancel = {W - 44, 4, 36, 30};
 static void layoutKeypad() {
   int cols = 3, rows = 4, gap = 6;
   int gw = (W - gap * (cols + 1)) / cols;
-  int top = 70;
+  int top = 70 * H / 240;
   int gh = (H - top - gap * (rows + 1)) / rows;
   for (int r = 0; r < rows; r++) {
     for (int c = 0; c < cols; c++) {
@@ -1110,6 +1534,36 @@ static String remainingLabel(float remainingSec) {
   return out;
 }
 
+// Standalone mode's bottom status line: "connected" while live readings are arriving
+// (status reports come every couple of seconds), otherwise a countdown -- the first
+// connection after boot takes ~17-25s (login, device lookup, cert fetch, TLS handshake),
+// and a target change drops the link for a few seconds. Drawn on its own strip so the
+// countdown can tick once a second without redrawing the whole screen.
+static void drawTmStatusLine(bool force) {
+  static uint32_t downSinceMs = 0;
+  static String lastText;
+  bool live = tmIsLive();
+  String text;
+  uint16_t color;
+  if (live) {
+    downSinceMs = 0;
+    text = "ThermoMaven connected";
+    color = C_GOOD;
+  } else {
+    if (downSinceMs == 0) downSinceMs = millis();
+    int left = 30 - (int)((millis() - downSinceMs) / 1000);
+    text = left > 0 ? "Connecting to ThermoMaven... " + String(left) + "s" : String("Connecting to ThermoMaven...");
+    color = C_WARN;
+  }
+  if (!force && text == lastText) return;
+  lastText = text;
+  int y = 224 * H / 240;
+  tft.fillRect(0, y - 9, W, 18, C_BG);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(color, C_BG);
+  tft.drawString(text, W / 2, y, 2);
+}
+
 static void drawCookScreen() {
   // Snapshot the shared cook status under the mutex, then draw from the copy --
   // the poll task updates these fields from the other core.
@@ -1126,16 +1580,19 @@ static void drawCookScreen() {
   uint16_t dot = (millis() - snap.lastOkMs < 15000) ? C_GOOD : C_BAD;
   tft.fillCircle(W - 8, 10, 4, dot);
 
+  // Original design's absolute Y positions assumed H=240; scale by H/240 so cyd40's
+  // taller 320px panel spreads them out instead of bunching everything near the top.
+  int y24 = 24 * H / 240, y64 = 64 * H / 240;
   int colL = W / 4, colR = (3 * W) / 4;
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString("CURRENT", colL, 24, 2);
-  tft.drawString("GRILL", colR, 24, 2);
+  tft.drawString("CURRENT", colL, y24, 2);
+  tft.drawString("GRILL", colR, y24, 2);
   tft.setTextColor(C_TEXT, C_BG);
   String curStr = isnan(snap.current) ? "--" : String((int)roundf(snap.current));
   String grillStr = isnan(snap.grill) ? "--" : String((int)roundf(snap.grill));
-  tft.drawString(curStr, colL, 64, 7);   // font 7 is 48px tall -- keep clear of the label below
-  tft.drawString(grillStr, colR, 64, 7);
+  tft.drawString(curStr, colL, y64, 7);   // font 7 is 48px tall -- keep clear of the label below
+  tft.drawString(grillStr, colR, y64, 7);
 
   // Bold white-on-black (vs. a pastel fill/text pair) so the target stays readable
   // whether or not invert-colours is on -- a full invert just swaps black and white.
@@ -1147,17 +1604,19 @@ static void drawCookScreen() {
   uint16_t bannerColor = C_LABEL;
   String banner = cookStateLabel(snap.cookState, bannerColor);
   tft.setTextColor(bannerColor, C_BG);
-  tft.drawString(banner, W / 2, 184, 2);
+  tft.drawString(banner, W / 2, 184 * H / 240, 2);
 
   String eta = remainingLabel(snap.remainingSec);
   if (eta.length()) {
     tft.setTextColor(C_LABEL, C_BG);
-    tft.drawString(eta, W / 2, 204, 2);
+    tft.drawString(eta, W / 2, 204 * H / 240, 2);
   }
 
-  if (!snap.haOk && millis() - snap.lastOkMs > 15000) {
+  if (cfg.tmMode == "standalone") {
+    drawTmStatusLine(true);
+  } else if (!snap.haOk && millis() - snap.lastOkMs > 15000) {
     tft.setTextColor(C_BAD, C_BG);
-    tft.drawString("Home Assistant unreachable", W / 2, 224, 1);
+    tft.drawString("Home Assistant unreachable", W / 2, 224 * H / 240, 1);
   }
 }
 
@@ -1218,10 +1677,11 @@ static void handleCookTap(int x, int y) {
 
 // ------------------------------------------------------------------ WiFi + LVGL glue
 static lv_disp_draw_buf_t lvDrawBuf;
-static lv_color_t lvPixels[320 * 10];
+static lv_color_t lvPixels[W * 10];
 static bool wifiUp = false;
 static bool pickerOpen = false;
 static bool servicesUp = false;
+static lv_indev_drv_t indevDrv;
 
 static void lvFlush(lv_disp_drv_t *disp, const lv_area_t *a, lv_color_t *colors) {
   uint32_t w = a->x2 - a->x1 + 1, h = a->y2 - a->y1 + 1;
@@ -1282,12 +1742,13 @@ static void handleRoot() {
   CookStatus snap = cook;
   xSemaphoreGive(stateMutex);
   String haState = snap.haOk ? "OK" : "not reachable";
+  bool standalone = cfg.tmMode == "standalone";
   String html;
   html.reserve(4096);
   html += htmlHead("ThermoMaven Display");
   html += "<h1>ThermoMaven Display</h1>";
   html += "<div class='card'>WiFi: " + htmlEscape(WiFi.SSID()) + " (" + WiFi.localIP().toString() + ")<br>";
-  html += "Home Assistant: " + haState + "<br>";
+  html += (standalone ? "ThermoMaven: " : "Home Assistant: ") + haState + "<br>";
   html += "Current / target: " + (isnan(snap.current) ? String("--") : String(snap.current, 1)) + " / " +
           (isnan(snap.target) ? String("--") : String(snap.target, 1)) + " &deg;F<br>";
   html += "Grill temp: " + (isnan(snap.grill) ? String("--") : String(snap.grill, 1)) + " &deg;F<br>";
@@ -1329,8 +1790,9 @@ static void handleRoot() {
 
   html += "<form method='POST' action='/recalibrate' onsubmit=\"return confirm('Restart and recalibrate the touch screen now?')\">"
           "<button type='submit'>Recalibrate touch</button></form>";
-  html += "<p><a href='/update'>Firmware update (OTA)</a> &middot; <a href='/share'>Share screen (social media)</a> "
-          "&middot; <a href='/screen.bmp'>Raw screen mirror</a></p>";
+  html += "<p><a href='/update'>Firmware update (OTA)</a>"
+          " &middot; <a href='/share'>Share screen (social media)</a> &middot; <a href='/screen.bmp'>Raw screen mirror</a>"
+          "</p>";
   html += "<p><a href='/debug/tmlogin'>Test ThermoMaven cloud login</a> (standalone mode)</p>";
   html += "</main></body></html>";
   web.send(200, "text/html", html);
@@ -1353,9 +1815,12 @@ static void handleSettingsPost() {
     }
     cfg.tmMode = newMode;
   }
-  if (web.hasArg("tmEmail")) cfg.tmEmail = web.arg("tmEmail");
+  // Blank-guarded like tmPass/tmCert/tmKey below: an empty field means "leave it alone",
+  // not "clear it" -- a settings POST that omits these for whatever reason shouldn't be
+  // able to wipe a saved email/region (same class of bug as the flip/invert checkboxes).
+  if (web.hasArg("tmEmail") && web.arg("tmEmail").length()) cfg.tmEmail = web.arg("tmEmail");
   if (web.hasArg("tmPass") && web.arg("tmPass").length()) cfg.tmPassword = web.arg("tmPass");
-  if (web.hasArg("tmRegion")) cfg.tmRegion = web.arg("tmRegion");
+  if (web.hasArg("tmRegion") && web.arg("tmRegion").length()) cfg.tmRegion = web.arg("tmRegion");
   if (web.hasArg("tmCert") && web.arg("tmCert").length()) cfg.tmClientCert = web.arg("tmCert");
   if (web.hasArg("tmKey") && web.arg("tmKey").length()) cfg.tmClientKey = web.arg("tmKey");
   // Only touch these when the real settings form was submitted (it carries this hidden
@@ -1396,6 +1861,11 @@ static void handleRecalibrate() {
 static void handleDebugSetTemp() {
   if (!web.hasArg("temp")) { web.send(400, "text/plain", "missing ?temp="); return; }
   float t = web.arg("temp").toFloat();
+  if (cfg.tmMode == "standalone") {
+    bool ok = tmSetTarget(t);
+    web.send(200, "text/plain", "ok=" + String(ok ? "1" : "0") + "\nresp=" + lastSetResp + "\n");
+    return;
+  }
   bool ok = haSetTarget(t);
   String out = "ok=" + String(ok ? "1" : "0") + "\ncode=" + String(lastSetCode) + "\nresp=" + lastSetResp +
                "\nurl=" + cfg.haUrl + "/api/services/climate/set_temperature" +
@@ -1426,11 +1896,75 @@ static void handleDebugTmStatus() {
                "\ncook_haOk=" + String(snap.haOk ? "1" : "0") + "\ncook_current=" + String(snap.current) +
                "\ncook_target=" + String(snap.target) + "\ncook_state=" + snap.cookState +
                "\ncook_last_ok_ms_ago=" + String(millis() - snap.lastOkMs) +
-               "\nfree_heap=" + String(ESP.getFreeHeap()) + "\nuptime_ms=" + String(millis()) +
+               // Byte-addressable RAM only: ESP.getFreeHeap()/getMaxAllocHeap() also count
+               // ~45KB of IRAM that malloc, WiFi and lwIP can't use, which hid a near-empty heap.
+               "\nfree_heap=" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT)) +
+               "\nmax_alloc_heap=" + String((unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT)) +
+               "\nmin_free_heap_ever=" + String((unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT)) +
+               "\npoll_stack_unused_min=" +
+               String(haPollTaskHandle ? (unsigned)uxTaskGetStackHighWaterMark(haPollTaskHandle) : 0u) +
+               "\nwifi_rssi=" + String(WiFi.RSSI()) +
+               "\nmqtt_msgs=" + String(tmMsgCount) + "\nmqtt_max_msg_len=" + String(tmMaxMsgLen) +
+               "\nmqtt_last_msg_type=" + String(tmLastMsgType) +
+               "\ncook_uuid=" + tm.cookUuid + "\ncook_mode=" + tm.cookingMode + "\ncook_start_client=" + tm.startClient +
+               "\nprobe_color=" + tm.probeColor + "\nlast_cmd_receipt=" + String(tmLastReceipt) +
+               "\nmqtt_last_msg_ms_ago=" + String(tmLastMsgMs ? millis() - tmLastMsgMs : 0) +
+               "\ntls_pool_free=" + String((unsigned)tmTlsPoolFree()) + "/" + String((unsigned)tmTlsHeapBytes) +
+               "\ntls_pool_min_free=" + String((unsigned)tmTlsPoolMinFree()) +
+               "\ntls_pool_fallback_allocs=" + String((unsigned long)tmTlsFallbackAllocs) +
+               "\npsram_size=" + String(ESP.getPsramSize()) + "\nfree_psram=" + String(ESP.getFreePsram()) +
+               "\nuptime_ms=" + String(millis()) +
                "\nstage_now=" + String(tmStage) + "\nstage_at_last_boot=" + String(tmStageAtBoot) +
                "\nreset_reason=" + String(tmLastResetReason) +
                "\nlast_error=" + tmLastErr;
   web.send(200, "text/plain", out);
+}
+
+// Investigative: memory by capability class plus real malloc() probes at the sizes lwIP
+// needs for outgoing TCP segments, and an N-byte send in chunks of a given size -- to pin
+// down why any response bigger than one TCP segment stalls the network stack.
+static void handleDebugMem() {
+  String out;
+  const struct { const char *name; uint32_t caps; } classes[] = {
+      {"internal", MALLOC_CAP_INTERNAL}, {"8bit", MALLOC_CAP_8BIT}, {"dma", MALLOC_CAP_DMA},
+      {"default", MALLOC_CAP_DEFAULT}, {"internal_8bit", MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT}};
+  for (auto &c : classes)
+    out += String(c.name) + ": free=" + String((unsigned)heap_caps_get_free_size(c.caps)) +
+           " largest=" + String((unsigned)heap_caps_get_largest_free_block(c.caps)) + "\n";
+  const size_t probes[] = {256, 1024, 1600, 2048, 4096, 8192, 16384};
+  for (size_t s : probes) {
+    void *p = malloc(s);
+    out += "malloc(" + String((unsigned)s) + ")=" + String(p ? "ok" : "FAIL") + "\n";
+    free(p);
+  }
+  web.send(200, "text/plain", out);
+}
+
+static void handleDebugSendTest() {
+  size_t n = web.hasArg("n") ? web.arg("n").toInt() : 4000;
+  size_t chunk = web.hasArg("chunk") ? web.arg("chunk").toInt() : n;
+  if (n > 32768) n = 32768;
+  if (chunk == 0 || chunk > n) chunk = n;
+  web.setContentLength(n);
+  web.send(200, "text/plain", "");
+  static char buf[1024];
+  memset(buf, 'x', sizeof(buf));
+  size_t sent = 0;
+  uint32_t t0 = millis();
+  while (sent < n) {
+    size_t want = min(chunk, n - sent);
+    size_t done = 0;
+    while (done < want) {
+      size_t piece = min(want - done, sizeof(buf));
+      size_t w = web.client().write((const uint8_t *)buf, piece);
+      if (w == 0) break;
+      done += w;
+    }
+    sent += done;
+    if (done < want) break;
+  }
+  Serial.printf("[%lu] sendtest n=%u chunk=%u sent=%u in %lums\n", (unsigned long)millis(), (unsigned)n,
+                (unsigned)chunk, (unsigned)sent, (unsigned long)(millis() - t0));
 }
 
 static void handleDebugTmLogin() {
@@ -1445,8 +1979,9 @@ static void handleDebugTmLogin() {
   bool devOk = loginOk && tmFetchDevices();
   bool certInfoOk = devOk && tmFetchMqttClientInfo();
   bool mqttOk = certInfoOk && tmMqttConnect();
-  if (mqttOk) tmFetchDevices();  // nudges the broker into pushing "user:device:list"
-  // Give the broker a moment to deliver that push before reporting mqttReady.
+  // tmMqttConnect() already subscribed to the per-user topic; give the broker a moment
+  // to deliver its own "user:device:list" push on that subscription before reporting
+  // mqttReady (see tmPoll()'s !mqttReady branch for why this needs no REST nudge).
   for (int i = 0; i < 10 && mqttOk; i++) {
     xSemaphoreTake(tmMqttMutex, portMAX_DELAY);
     tmMqtt.loop();
@@ -1478,7 +2013,7 @@ static void handleDebugTmLogin() {
                "\nmqtt_client_id=" + clientId + "\nmqtt_sub_topic=" + subTopic +
                "\nmqtt_connected=" + String(mqttConnected ? "1" : "0") +
                "\nmqtt_pub_topic=" + pubTopic + "\nmqtt_ready=" + String(mqttReady ? "1" : "0") +
-               "\nfree_heap=" + String(ESP.getFreeHeap()) +
+               "\nfree_heap=" + String((unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT)) +
                "\nlast_error=" + tmLastErr;
   web.send(200, "text/plain", out);
 }
@@ -1595,6 +2130,8 @@ static void startServices() {
   web.on("/debug/settemp", HTTP_POST, handleDebugSetTemp);
   web.on("/debug/tmlogin", HTTP_GET, handleDebugTmLogin);
   web.on("/debug/tmstatus", HTTP_GET, handleDebugTmStatus);
+  web.on("/debug/mem", HTTP_GET, handleDebugMem);
+  web.on("/debug/sendtest", HTTP_GET, handleDebugSendTest);
   web.on("/debug/tmcert", HTTP_GET, handleDebugTmCert);
   web.on("/debug/tmdevices", HTTP_GET, handleDebugTmDevices);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
@@ -1611,8 +2148,17 @@ static void startServices() {
 }
 
 // ------------------------------------------------------------------ setup / loop
+// Logs every failed heap allocation (size, requesting function, current poll stage). ROM
+// printf, not Serial: this runs inside the failing allocation and mustn't allocate itself.
+static void onAllocFailed(size_t size, uint32_t caps, const char *fn) {
+  esp_rom_printf("[%u] ALLOC FAILED %u bytes caps=0x%x in %s, stage=%s, free8=%u\n", (unsigned)millis(),
+                 (unsigned)size, (unsigned)caps, fn ? fn : "?", tmStage,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT));
+}
+
 void setup() {
   Serial.begin(115200);
+  heap_caps_register_failed_alloc_callback(onAllocFailed);
   // Snapshot whatever tmStage says *before* anything in this boot can overwrite it --
   // on a true cold power-on this RTC-retained memory is uninitialized garbage, which
   // esp_reset_reason() tells apart from an actual prior crash. Treating brownout as a
@@ -1632,11 +2178,28 @@ void setup() {
   tmSetStage("boot");
   stateMutex = xSemaphoreCreateMutex();
   tmMqttMutex = xSemaphoreCreateMutex();
-  for (int i = 0; i < 16; i++) tmDeviceSn += "0123456789abcdef"[random(16)];
+  // The cloud derives the MQTT client id from this (android-<userId>-US-<deviceSn>), and
+  // AWS takes ~20s to authorize a brand-new client id -- with a fresh random one every
+  // boot, every connect attempt in that window timed out waiting for CONNACK. Keeping it
+  // fixed across reboots (like the phone app does) reuses an id AWS already knows.
+  prefs.begin("thermomaven", false);
+  tmDeviceSn = prefs.getString("tmSn", "");
+  if (tmDeviceSn.length() != 16) {
+    tmDeviceSn = "";
+    for (int i = 0; i < 16; i++) tmDeviceSn += "0123456789abcdef"[esp_random() % 16];
+    prefs.putString("tmSn", tmDeviceSn);
+  }
+  prefs.end();
   tft.init();
   settingsLoad();
   applyRotation();
   applyInversion();
+#ifdef BOARD_CYD40
+  // W/H are 480x320 here (this board's full native panel size, see the #define above),
+  // so the UI and touch calibration below draw to and calibrate against the whole screen
+  // -- no viewport/letterboxing needed.
+  tft.fillScreen(TFT_BLACK);
+#endif
 
   xptBegin();
   loadTouchAff();
@@ -1656,11 +2219,16 @@ void setup() {
   dispDrv.flush_cb = lvFlush;
   dispDrv.draw_buf = &lvDrawBuf;
   lv_disp_drv_register(&dispDrv);
-  static lv_indev_drv_t indevDrv;
   lv_indev_drv_init(&indevDrv);
   indevDrv.type = LV_INDEV_TYPE_POINTER;
   indevDrv.read_cb = lvTouch;
   lv_indev_drv_register(&indevDrv);
+#ifdef BOARD_CYD40
+  // LVGL's own periodic timers (indev read and display refresh alike) don't fire
+  // reliably on this board for reasons never root-caused -- loop() below drives
+  // both of their public callbacks (lv_indev_read_timer_cb / lv_refr_now) directly
+  // instead of relying on lv_timer_handler()'s own scheduling for them.
+#endif
   lv_obj_set_style_bg_color(lv_scr_act(), lv_color_black(), 0);
 
   showMessage("ThermoMaven", "Connecting to WiFi...");
@@ -1671,14 +2239,25 @@ void setup() {
   TouchWifiProvisioner::begin(lv_scr_act(), HOSTNAME, [](const String &ip) {
     wifiUp = true;
     pickerOpen = false;
+    // Modem power-save duty-cycles the radio between beacons when nothing's actively
+    // transmitting. Standalone mode's MQTT connection needs to receive unsolicited
+    // broker pushes at any time, which power-save's sleep window can delay or drop.
+    // Costs a little extra idle current; worth it here.
+    WiFi.setSleep(false);
     configTime(0, 0, "pool.ntp.org", "time.nist.gov");  // standalone mode's request signing needs real wall-clock time
     if (!servicesUp) startServices();
     static bool pollTaskStarted = false;
     if (!pollTaskStarted) {
       pollTaskStarted = true;
-      // 32K: 8K crash-looped immediately (plain stack overflow in the mbedTLS
-      // handshake), 16K reduced but didn't eliminate crashing.
-      xTaskCreatePinnedToCore(haPollTask, "haPoll", 32768, nullptr, 1, nullptr, 0);
+      // Measured peak stack use is ~5KB (poll_stack_unused_min in /debug/tmstatus, through
+      // logins and MQTT handshakes) -- mbedTLS keeps its big buffers on the heap, not the
+      // stack. It used to be 32KB, which with the TLS pool left ~7KB of usable RAM for
+      // WiFi/lwIP and the board kept dropping off the network.
+      xTaskCreatePinnedToCore(haPollTask, "haPoll", 14336, nullptr, 1, &haPollTaskHandle, 0);
+      // Only standalone mode does TLS; HA mode keeps the RAM. An open MQTT session holds
+      // ~43KB of this pool; a handshake's brief peak (~58KB) spills into the general heap
+      // via tmTlsCalloc()'s fallback.
+      if (cfg.tmMode == "standalone") tmTlsPoolInit(52 * 1024);
       // The *remaining* crashes (confirmed via esp_reset_reason() == ESP_RST_TASK_WDT,
       // exposed at /debug/tmstatus) were a second, different problem: this task's
       // blocking TLS/HTTPS calls don't yield often enough internally, so they can
@@ -1695,16 +2274,65 @@ void setup() {
 }
 
 void loop() {
+#ifdef BOARD_CYD40
+  // loop() has no delay() anywhere, so without this gate the touch-SPI read inside
+  // lv_indev_read_timer_cb() below would run as fast as the CPU allows -- hundreds/
+  // thousands of times a second instead of LVGL's intended ~30ms indev poll period.
+  // That nonstop SPI traffic was starving the WiFi scan (confirmed: scan never
+  // completed, UI stuck on "Scanning for networks..."). Match the library's own
+  // LV_INDEV_DEF_READ_PERIOD (30ms) instead of hammering the bus.
+  static unsigned long lastTouchPoll = 0;
+  if (millis() - lastTouchPoll >= 30) {
+    lastTouchPoll = millis();
+    if (indevDrv.read_timer) lv_indev_read_timer_cb(indevDrv.read_timer);
+  }
+#endif
   TouchWifiProvisioner::loop();
-  static uint32_t lvKids = 0;
+  {
+    // Serial heartbeat from this core, independent of the network: shows whether the
+    // board is alive and what WiFi/heap/poll-task state it's in even while it can't be
+    // reached over the network at all.
+    static uint32_t lastBeat = 0;
+    if (millis() - lastBeat >= 2000) {
+      lastBeat = millis();
+      Serial.printf("[%lu] hb wifi=%d rssi=%d up=%d heap=%u min=%u tls=%u fb=%lu stage=%s msgs=%lu\n",
+                    (unsigned long)millis(), (int)WiFi.status(), (int)WiFi.RSSI(), (int)wifiUp,
+                    (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                    (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), (unsigned)tmTlsPoolFree(),
+                    (unsigned long)tmTlsFallbackAllocs, tmStage, (unsigned long)tmMsgCount);
+    }
+  }
   if (!wifiUp) {
-    uint32_t k = lv_obj_get_child_cnt(lv_scr_act());
-    if (k != lvKids) { lvKids = k; if (k) lv_obj_invalidate(lv_scr_act()); }
+    // The child-count-diff this replaced only caught lv_scr_act()'s own direct
+    // children changing (e.g. a brand-new provisioner screen appearing -- that's
+    // why language->picker and similar whole-screen transitions always redrew
+    // fine). TouchWifiProvisioner rebuilds its network list as a *grandchild*
+    // (inside _screen/_list) once a scan completes, which never changes
+    // lv_scr_act()'s own child count -- so that redraw was never queued.
+    // But the deeper issue is that LVGL's own periodic display-refresh timer isn't
+    // firing on this board at all -- the same underlying problem as the indev read
+    // timer above, just not noticed until a screen needed a *second* redraw.
+    // lv_refr_now(NULL) calls the display's internal refresh callback directly, the
+    // same way indevDrv's is driven manually above, bypassing whatever is wrong
+    // with LVGL's own timer scheduling here.
+    static unsigned long lastRefresh = 0;
+    if (millis() - lastRefresh >= 30) {
+      lastRefresh = millis();
+      lv_obj_invalidate(lv_scr_act());
+      lv_refr_now(NULL);
+    }
   }
   if (!wifiUp || pickerOpen) lv_timer_handler();
   if (servicesUp) { web.handleClient(); ElegantOTA.loop(); }
 
-  if (!wifiUp || pickerOpen) return;
+  if (!wifiUp || pickerOpen) {
+    // CYD-PhotoFrame's equivalent loop (lv_timer_handler(); TouchWifiProvisioner::loop();)
+    // paces every pass with delay(5) and has no touch/scan issues; ours had no delay
+    // anywhere, so it busy-spun the CPU/SPI/display bus as fast as possible between
+    // touch reads even after throttling those reads themselves. Match their cadence.
+    delay(5);
+    return;
+  }
 
   // HA polling runs on its own core (haPollTask); here we just redraw when it has
   // actually written something new, plus a periodic forced redraw so the WiFi/HA dot's
@@ -1733,6 +2361,8 @@ void loop() {
       lastDrawn = snap;
       haveLastDrawn = true;
       lastForced = millis();
+    } else if (cfg.tmMode == "standalone") {
+      drawTmStatusLine(false);  // only repaints its own strip, and only when the text changed
     }
   }
 

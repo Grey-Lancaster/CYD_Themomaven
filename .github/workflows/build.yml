@@ -97,6 +97,15 @@ jobs:
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
 
+            ## New in 0.9.7
+
+            - **2.8-inch CYD: the WiFi setup screens respond to taps** (0.9.6's 2.8-inch build ignored
+              them after touch calibration).
+            - WiFi setup no longer gets stuck on "Scan failed, retrying..." after pressing Back while
+              it's connecting (TouchWifiProvisioner 1.7.2).
+            - Standalone mode is now the default, and until the board is set up its screen says to open
+              `http://thermomaven.local` (and shows its IP address) to enter your details.
+
             ## New in 0.9.6
 
             - **The 2.8-inch yellow CYD is now supported** (in the web installer too), with its own
@@ -123,9 +132,9 @@ jobs:
 
             - Shows the ThermoMaven probe's current, grill and target temperatures, cook state and
               estimated finish time. Tap the target to change it.
-            - **Home Assistant mode** (default): reads and sets the probe through Home Assistant's
+            - **Home Assistant mode**: reads and sets the probe through Home Assistant's
               ThermoMaven integration.
-            - **Standalone mode** (no Home Assistant): talks to the ThermoMaven cloud directly over
+            - **Standalone mode** (the default, no Home Assistant needed): talks to the ThermoMaven cloud directly over
               MQTT, and changes the target through the ThermoMaven app's own command endpoint. The screen
               shows "ThermoMaven connected", or a countdown while it connects (about 20 seconds after
               power-on).

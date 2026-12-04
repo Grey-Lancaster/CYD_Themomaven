@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.6"
+#define FW_VERSION "0.9.7"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -84,9 +84,8 @@ struct Settings {
   String remainingEntity = "sensor.kitchen_thermomaven_g1_rmna_remaining_cook_time";
 
   // Standalone mode: talk to the ThermoMaven cloud account directly, no Home Assistant
-  // needed. "ha" (default) keeps today's behaviour untouched; "standalone" is new and
-  // still a work in progress (see the standalone section below).
-  String tmMode = "ha";
+  // needed ("standalone", the default), or "ha" to go through Home Assistant instead.
+  String tmMode = "standalone";
   String tmEmail = "";
   String tmPassword = "";
   String tmRegion = "US";
@@ -1617,7 +1616,32 @@ static void drawProbeTemp(const CookStatus &s) {
   tft.drawString(tempStr(s.current), colL, y64, 7);
 }
 
+// True until the chosen mode has what it needs to fetch anything: standalone needs the
+// ThermoMaven login and the MQTT certificate/key, Home Assistant mode needs a token.
+static bool needsSetup() {
+  if (cfg.tmMode == "standalone")
+    return !cfg.tmEmail.length() || !cfg.tmPassword.length() || !cfg.tmClientCert.length() || !cfg.tmClientKey.length();
+  return !cfg.haToken.length();
+}
+
+// Shown instead of the temperatures until the board is set up.
+static void drawSetupScreen() {
+  tft.fillScreen(C_BG);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(C_ACCENT, C_BG);
+  tft.drawString("Almost done!", W / 2, H / 2 - 60, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("On a phone or computer on this WiFi, open:", W / 2, H / 2 - 22, 2);
+  tft.setTextColor(C_GOOD, C_BG);
+  tft.drawString("http://" HOSTNAME ".local", W / 2, H / 2 + 6, 4);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("or  http://" + WiFi.localIP().toString(), W / 2, H / 2 + 36, 2);
+  tft.setTextColor(C_LABEL, C_BG);
+  tft.drawString("and enter your ThermoMaven details.", W / 2, H / 2 + 62, 2);
+}
+
 static void drawCookScreen() {
+  if (needsSetup()) { drawSetupScreen(); return; }
   // Snapshot the shared cook status under the mutex, then draw from the copy --
   // the poll task updates these fields from the other core.
   xSemaphoreTake(stateMutex, portMAX_DELAY);
@@ -1755,6 +1779,7 @@ static void handleKeypadTap(int x, int y) {
 }
 
 static void handleCookTap(int x, int y) {
+  if (needsSetup()) return;  // setup prompt on screen, no target box
   if (hit(targetBox, x, y)) openKeypad();
 }
 
@@ -2424,7 +2449,9 @@ void setup() {
 }
 
 void loop() {
-#ifdef BOARD_CYD40
+  // Both boards: LVGL's own indev timer doesn't fire here (on the 2.8" too -- without this
+  // the WiFi setup screens ignored every tap while touch calibration, which reads touch
+  // directly, worked fine), so poll it from here.
   // loop() has no delay() anywhere, so without this gate the touch-SPI read inside
   // lv_indev_read_timer_cb() below would run as fast as the CPU allows -- hundreds/
   // thousands of times a second instead of LVGL's intended ~30ms indev poll period.
@@ -2436,7 +2463,6 @@ void loop() {
     lastTouchPoll = millis();
     if (indevDrv.read_timer) lv_indev_read_timer_cb(indevDrv.read_timer);
   }
-#endif
   TouchWifiProvisioner::loop();
   {
     // Serial heartbeat from this core, independent of the network: shows whether the
@@ -2514,7 +2540,7 @@ void loop() {
       lastDrawn = snap;
       haveLastDrawn = true;
       lastForced = millis();
-    } else if (cfg.tmMode == "standalone") {
+    } else if (cfg.tmMode == "standalone" && !needsSetup()) {
       drawTmStatusLine(false);  // only repaints its own strip, and only when the text changed
     }
   }

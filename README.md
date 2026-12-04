@@ -9,9 +9,9 @@ temperature and cooking state, with a tap on the target to change it.
 *Sample readings, captured from the board's own `/screen.bmp` mirror.*
 
 It has two data-source modes, picked on the settings page:
-- **Home Assistant** (the default) -- talks to HA's local REST API, via the fixed
+- **Home Assistant** -- talks to HA's local REST API, via the fixed
   [ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha) integration.
-- **Standalone** -- talks to the ThermoMaven cloud account directly, no Home Assistant
+- **Standalone** (the default) -- talks to the ThermoMaven cloud account directly, no Home Assistant
   required: live probe/grill/target temperatures, probe and base battery levels, and
   target changes from the touch screen. See [Standalone mode](#standalone-mode) below.
 
@@ -120,7 +120,7 @@ this; it just keeps retrying normally until the network's back. Check `/debug/tm
 `max_alloc_heap` / `free_heap` fields to see the gap between total free memory and the
 largest actual block live, and `stage_at_last_boot` (reads `watchdog:restartFragmented`
 when this is what caused the last reboot) to confirm it fired. Home Assistant mode is
-unaffected either way and remains the default.
+unaffected either way.
 
 ## Pins / board
 

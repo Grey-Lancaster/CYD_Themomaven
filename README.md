@@ -11,6 +11,20 @@ It has two data-source modes, picked on the settings page:
   no Home Assistant required. See [Standalone mode](#standalone-mode-work-in-progress)
   below for what currently works.
 
+## Install
+
+**Easiest: the [web installer](https://grey-lancaster.github.io/Thermomaven/)** -- Chrome or Edge
+on a computer, board plugged in by USB, click the button for your board (2.8" CYD or 4.0" CYD).
+
+Every [release](https://github.com/Grey-Lancaster/Thermomaven/releases/latest) also has, per board:
+- `ThermoMaven-<board>-factory.bin` -- the complete image, flashed at offset 0
+  (`esptool.py --chip esp32 write_flash 0x0 ThermoMaven-cyd40-factory.bin`).
+- `ThermoMaven-<board>-update.bin` -- the app alone, for a display that's already running:
+  upload it at `http://thermomaven.local/update` to keep WiFi and settings.
+
+Releases are built by GitHub Actions (`.github/workflows/build.yml`) when a `v*` tag is
+pushed; the tag must match `FW_VERSION` in `src/main.cpp`.
+
 ## Setup
 
 1. Flash it (see below).
@@ -75,16 +89,28 @@ What works today:
   bundle with.) With that done, live current/grill/target/cooking-state data flows in
   over MQTT right after a fresh boot.
 
-What's still unreliable: **reconnecting** after that first MQTT connection drops.
-Rather than a crash, it now hits `RSA - BIGNUM - Memory allocation failed` during the
-handshake's private-key operation -- `free_heap` is consistently healthy (not
-exhausted) when this happens, so it's heap *fragmentation*: a 2048-bit RSA operation
-needs a large contiguous block, and other allocations elsewhere (JSON parsing, web
-requests) apparently prevent one from reliably being available on a later attempt. A
-`.stop()` before reconnecting and backing off between attempts both help some but
-don't eliminate it. Needs either reducing what else is sharing the heap around a
-reconnect, or tuning mbedTLS's RSA workspace -- tracked as a follow-up. Home Assistant
-mode is unaffected either way and remains the default.
+**Reconnecting** after that first MQTT connection drops used to be unreliable, hitting
+`RSA - BIGNUM - Memory allocation failed` during the handshake's private-key operation --
+`free_heap` was consistently healthy (not exhausted) when this happened, so it's heap
+*fragmentation*: the TLS handshake needs a large *contiguous* block (this board's
+precompiled Arduino-ESP32 core fixes mbedTLS's SSL record buffers at 16KB in + 16KB out,
+plus a few more KB for X.509 parsing and the RSA op itself), and there's no PSRAM here to
+fall back on, nor a way to shrink those fixed buffers without rebuilding the whole
+framework from source. A `.stop()` before reconnecting and backing off between attempts
+both help, but neither eliminates it once the heap gets bad enough.
+
+Since nothing at this firmware's level can defragment the heap once it's fragmented, the
+fix is a watchdog, not a cure: `tmPoll()` skips a reconnect attempt entirely (rather than
+burn through a doomed handshake) whenever `ESP.getMaxAllocHeap()` is below a safe floor,
+and if MQTT stays disconnected for more than 3 minutes *while* that floor isn't met, the
+device does a clean `ESP.restart()` -- WiFi, the saved account login, and all NVS
+settings survive the reboot, so this costs a few seconds of blank screen, not a re-setup.
+A plain WiFi/internet outage (which doesn't by itself fragment the heap) doesn't trigger
+this; it just keeps retrying normally until the network's back. Check `/debug/tmstatus`'s
+`max_alloc_heap` / `free_heap` fields to see the gap between total free memory and the
+largest actual block live, and `stage_at_last_boot` (reads `watchdog:restartFragmented`
+when this is what caused the last reboot) to confirm it fired. Home Assistant mode is
+unaffected either way and remains the default.
 
 ## Pins / board
 

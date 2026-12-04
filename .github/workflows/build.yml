@@ -1,0 +1,114 @@
+name: Build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write   # tag pushes create a GitHub Release
+
+jobs:
+  build:
+    name: build (${{ matrix.env }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Both boards are plain ESP32 (4MB flash) with the same partitions.csv: bootloader
+        # at 0x1000, partition table at 0x8000, otadata (boot_app0) at 0xe000, app at 0x10000.
+        # No SPIFFS image in this project.
+        env: [cyd, cyd40]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+      - run: pip install platformio esptool==4.8.1
+
+      # A release tag must match the version the firmware reports (FW_VERSION in
+      # src/main.cpp), so the screen and /update page never show a different number
+      # than the release they came from.
+      - name: Check tag matches FW_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          SRC=$(sed -n 's/^#define FW_VERSION "\(.*\)"/\1/p' src/main.cpp)
+          TAG=${GITHUB_REF_NAME#v}
+          echo "FW_VERSION=$SRC tag=$TAG"
+          test "$SRC" = "$TAG"
+
+      - name: Build firmware
+        run: pio run -e ${{ matrix.env }}
+
+      - name: Build merged flash image
+        run: |
+          B=.pio/build/${{ matrix.env }}
+          mkdir -p dist
+          BOOT=$(find ~/.platformio/packages/framework-arduinoespressif32 -name boot_app0.bin | head -1)
+          # The merged file is flashed at offset 0 (web installer / esptool); the update
+          # file is the app alone, for the board's own /update page.
+          esptool.py --chip esp32 merge_bin \
+            -o dist/ThermoMaven-${{ matrix.env }}-factory.bin \
+            --flash_mode dio --flash_freq 40m --flash_size 4MB \
+            0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT" 0x10000 $B/firmware.bin
+          cp $B/firmware.bin dist/ThermoMaven-${{ matrix.env }}-update.bin
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.env }}
+          path: dist/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: ls -l dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ThermoMaven Display ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}   # tags like v1.0-beta1 are marked pre-release
+          files: dist/*
+          body: |
+            ## Easiest: the web installer
+
+            ### [➡ Open the Web Installer](https://grey-lancaster.github.io/Thermomaven/)
+
+            Use **Chrome or Edge on a computer**, plug the display in by USB and click the button for your board:
+
+            | Installer button | Build file | Board |
+            | --- | --- | --- |
+            | **1. 2.8" CYD** | `cyd` | The standard Cheap Yellow Display, ILI9341 320×240 |
+            | **2. 4.0" CYD** | `cyd40` | Freenove ESP32 Display 4.0-inch (plain ESP32), ST7796 480×320, resistive touch |
+
+            ## Files in this release
+
+            - **`*-factory.bin`**: the complete image. This is what the installer flashes (offset 0).
+              Or: `esptool.py --chip esp32 write_flash 0x0 ThermoMaven-cyd40-factory.bin`
+            - **`*-update.bin`**: firmware only, for a display that is already running: open
+              `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
+
+            ## What's in 0.9
+
+            First public release.
+
+            - Shows the ThermoMaven probe's current, grill and target temperatures, cook state and
+              estimated finish time. Tap the target to change it.
+            - **Home Assistant mode** (default): reads and sets the probe through Home Assistant's
+              ThermoMaven integration.
+            - **Standalone mode** (no Home Assistant): talks to the ThermoMaven cloud directly over
+              MQTT, and changes the target through the ThermoMaven app's own command endpoint. The screen
+              shows "ThermoMaven connected", or a countdown while it connects (about 20 seconds after
+              power-on). Still new: tested on the 4.0-inch board only.
+            - WiFi is set up on the display's own touch screen. Settings are on its web page at
+              `http://thermomaven.local`, with firmware updates at `/update`.

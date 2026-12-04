@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.5"
+#define FW_VERSION "0.9.6"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -1507,7 +1507,12 @@ static bool tmSetTarget(float newTemp) {
 // Scaled from the original 320x240 design (90,112,140,44) so cyd40's bigger 480x320
 // panel gets a proportionally bigger, correctly centered target box instead of a
 // small one sized for the smaller screen.
+#ifdef BOARD_CYD40
 static const Btn targetBox = {90 * W / 320, 112 * H / 240, 140 * W / 320, 44 * H / 240};
+#else
+// Narrower on the 2.8" screen so the battery labels either side have room.
+static const Btn targetBox = {100, 114, 120, 44};
+#endif
 static bool keypadOpen = false;
 static String keypadEntry;
 static Btn kpKeys[12];
@@ -1598,7 +1603,11 @@ static String tempStr(float v) { return isnan(v) ? String("--") : String(v, 1); 
 
 // Just the big probe number, so blinking doesn't repaint the whole screen.
 static void drawProbeTemp(const CookStatus &s) {
+#ifdef BOARD_CYD40
   int colL = W / 4, y64 = 64 * H / 240;
+#else
+  int colL = W / 4, y64 = 67;  // must match drawCookScreen()
+#endif
   bool blink;
   uint16_t color = probeColor(s, blink);
   tft.fillRect(colL - 90, y64 - 26, 180, 52, C_BG);
@@ -1626,7 +1635,11 @@ static void drawCookScreen() {
 
   // Original design's absolute Y positions assumed H=240; scale by H/240 so cyd40's
   // taller 320px panel spreads them out instead of bunching everything near the top.
+#ifdef BOARD_CYD40
   int y24 = 24 * H / 240, y64 = 64 * H / 240;
+#else
+  int y24 = 30, y64 = 67;  // 2.8": clear of the header line above
+#endif
   int colL = W / 4, colR = (3 * W) / 4;
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
@@ -1717,6 +1730,13 @@ static void handleKeypadTap(int x, int y) {
         t = constrain(t, 32, 212);  // the ThermoMaven server rejects anything above 212.0F
         showMessage("Setting target...", String((int)t) + " F");
         bool ok = (cfg.tmMode == "standalone") ? tmSetTarget(t) : haSetTarget(t);
+        if (ok) {
+          // Show the new target straight away instead of waiting for the next status
+          // report to confirm it (standalone mode's link takes a few seconds to come back).
+          xSemaphoreTake(stateMutex, portMAX_DELAY);
+          cook.target = (int)t;
+          xSemaphoreGive(stateMutex);
+        }
         showMessage(ok ? "Target updated" : "Could not set target", ok ? "" : (lastSetCode ? "HTTP " + String(lastSetCode) : String("")), ok ? "" : lastSetResp.substring(0, 60), ok ? C_GOOD : C_BAD);
         delay(ok ? 900 : 2200);
       }
@@ -2213,10 +2233,8 @@ static void handleScreenBmp() {
 #endif
       uint8_t r = (p >> 11) & 0x1F, g = (p >> 5) & 0x3F, b = p & 0x1F;
       uint8_t r8 = (r * 255) / 31, g8 = (g * 255) / 63, b8 = (b * 255) / 31;
-      // readRect() returns raw GRAM content, which does not reflect the ILI9341's
-      // hardware display-inversion register -- invert here too so the mirror matches
-      // what the panel actually shows.
-      if (cfg.invertColors) { r8 = 255 - r8; g8 = 255 - g8; b8 = 255 - b8; }
+      // No inversion step here even with invertColors on: on the 2.8" board the readback
+      // already matches what the panel shows (inverting it gave a white background).
       rowOut[x * 3 + 0] = b8;
       rowOut[x * 3 + 1] = g8;
       rowOut[x * 3 + 2] = r8;

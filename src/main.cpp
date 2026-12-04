@@ -39,7 +39,7 @@
 #include <vector>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.8"
+#define FW_VERSION "0.9.9"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -481,6 +481,7 @@ struct CookStatus {
   float remainingSec = NAN;
   float probeBattery = NAN;  // %, standalone mode only (NAN = not reported, e.g. probe docked)
   float baseBattery = NAN;   // %, standalone mode only
+  String baseBatteryStatus;  // "normal" / "low" / "charging" (standalone mode only)
   String cookState = "unknown";
   uint32_t lastOkMs = 0;
 };
@@ -1158,10 +1159,12 @@ static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int lengt
     // Probe battery is dropped from the report while the probe sits in the base.
     float probeBattery = p0["batteryValue"].isNull() ? NAN : p0["batteryValue"].as<float>();
     float baseBattery = cmdData["batteryValue"].isNull() ? NAN : cmdData["batteryValue"].as<float>();
+    String baseBatteryStatus = cmdData["batteryStatus"] | "";
 
     xSemaphoreTake(stateMutex, portMAX_DELAY);
     cook.probeBattery = probeBattery;
     cook.baseBattery = baseBattery;
+    cook.baseBatteryStatus = baseBatteryStatus;
     if (probeColor.length()) tm.probeColor = probeColor;
     // A docked probe drops cookUuid from the report: that means no cook is running, so
     // forget the old one rather than mutate a cook that's already over.
@@ -1704,6 +1707,11 @@ static void drawCookScreen() {
     tft.drawString(pct(snap.probeBattery), bxL, byVal, 4);
     tft.setTextColor(pctColor(snap.baseBattery), C_BG);
     tft.drawString(pct(snap.baseBattery), bxR, byVal, 4);
+    // The base reports "charging" while plugged in (its percentage jumps around then).
+    if (snap.baseBatteryStatus == "charging") {
+      tft.setTextColor(C_GOOD, C_BG);
+      tft.drawString("charging", bxR, targetBox.y + targetBox.h + 8, 2);
+    }
   }
 
   uint16_t bannerColor = C_LABEL;
@@ -1893,7 +1901,8 @@ static void handleRoot() {
   html += "Grill temp: " + (isnan(snap.grill) ? String("--") : String(snap.grill, 1)) + " &deg;F<br>";
   if (standalone) {
     auto pct = [](float v) { return isnan(v) ? String("--") : String((int)roundf(v)) + "%"; };
-    html += "Battery: probe " + pct(snap.probeBattery) + ", base " + pct(snap.baseBattery) + "<br>";
+    html += "Battery: probe " + pct(snap.probeBattery) + ", base " + pct(snap.baseBattery) +
+            (snap.baseBatteryStatus == "charging" ? String(" (charging)") : String("")) + "<br>";
   }
   html += "Cooking state: " + htmlEscape(snap.cookState) + "<br>";
   String eta = remainingLabel(snap.remainingSec);
@@ -2635,6 +2644,7 @@ void loop() {
                    floatChanged(snap.remainingSec, lastDrawn.remainingSec) ||
                    floatChanged(snap.probeBattery, lastDrawn.probeBattery) ||
                    floatChanged(snap.baseBattery, lastDrawn.baseBattery) ||
+                   snap.baseBatteryStatus != lastDrawn.baseBatteryStatus ||
                    snap.cookState != lastDrawn.cookState || snap.haOk != lastDrawn.haOk;
     static uint32_t lastForced = 0;
     bool forced = millis() - lastForced > 4000 || screenThemeChanged;

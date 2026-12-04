@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.3"
+#define FW_VERSION "0.9.4"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -59,6 +59,7 @@ static const int W = 320, H = 240;
 #define C_GOOD (cfg.lightTheme ? 0x0460 : 0x07E0)    // green
 #define C_WARN (cfg.lightTheme ? 0xB400 : 0xFFE0)    // yellow
 #define C_BAD (cfg.lightTheme ? 0xC800 : 0xF800)     // red
+#define C_AMBER (cfg.lightTheme ? 0xCC00 : 0xFDE0)   // probe nearing target
 
 TFT_eSPI tft = TFT_eSPI();
 Preferences prefs;
@@ -74,6 +75,7 @@ struct Settings {
   bool invertColors = true;
 #endif
   bool lightTheme = false;     // screen (and web page) light instead of dark
+  int warnDeg = 25;            // probe shows amber within this many degrees below target
   String haUrl = "http://homeassistant.local:8123";
   String haToken = "";
   String climateEntity = "climate.kitchen_thermomaven_g1_rmna_probe_1_control";
@@ -103,6 +105,7 @@ static void settingsLoad() {
   cfg.flipped = prefs.getBool("flip", cfg.flipped);
   cfg.invertColors = prefs.getBool("inv", cfg.invertColors);
   cfg.lightTheme = prefs.getBool("light", cfg.lightTheme);
+  cfg.warnDeg = prefs.getInt("warnDeg", cfg.warnDeg);
   cfg.haUrl = prefs.getString("haUrl", cfg.haUrl);
   cfg.haToken = prefs.getString("haTok", cfg.haToken);
   cfg.climateEntity = prefs.getString("climEnt", cfg.climateEntity);
@@ -123,6 +126,7 @@ static void settingsSave() {
   prefs.putBool("flip", cfg.flipped);
   prefs.putBool("inv", cfg.invertColors);
   prefs.putBool("light", cfg.lightTheme);
+  prefs.putInt("warnDeg", cfg.warnDeg);
   prefs.putString("haUrl", cfg.haUrl);
   prefs.putString("haTok", cfg.haToken);
   prefs.putString("climEnt", cfg.climateEntity);
@@ -1576,6 +1580,31 @@ static void drawTmStatusLine(bool force) {
   tft.drawString(text, W / 2, y, 2);
 }
 
+// Probe temperature colour: green while well below target, amber within cfg.warnDeg
+// degrees of it, and blinking red once it's above target (compared as the whole
+// degrees shown, so "160" against a 160 target isn't called over).
+static bool probeBlinkOn = true;
+static uint16_t probeColor(const CookStatus &s, bool &blink) {
+  blink = false;
+  if (isnan(s.current) || isnan(s.target)) return C_TEXT;
+  int cur = (int)roundf(s.current), tgt = (int)roundf(s.target);
+  if (cur > tgt) { blink = true; return C_BAD; }
+  if (tgt - cur <= cfg.warnDeg) return C_AMBER;
+  return C_GOOD;
+}
+
+// Just the big probe number, so blinking doesn't repaint the whole screen.
+static void drawProbeTemp(const CookStatus &s) {
+  int colL = W / 4, y64 = 64 * H / 240;
+  bool blink;
+  uint16_t color = probeColor(s, blink);
+  tft.fillRect(colL - 90, y64 - 26, 180, 52, C_BG);
+  if (blink && !probeBlinkOn) return;
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(color, C_BG);
+  tft.drawString(isnan(s.current) ? "--" : String((int)roundf(s.current)), colL, y64, 7);
+}
+
 static void drawCookScreen() {
   // Snapshot the shared cook status under the mutex, then draw from the copy --
   // the poll task updates these fields from the other core.
@@ -1601,10 +1630,9 @@ static void drawCookScreen() {
   tft.drawString("PROBE", colL, y24, 2);
   tft.drawString("GRILL", colR, y24, 2);
   tft.setTextColor(C_TEXT, C_BG);
-  String curStr = isnan(snap.current) ? "--" : String((int)roundf(snap.current));
   String grillStr = isnan(snap.grill) ? "--" : String((int)roundf(snap.grill));
-  tft.drawString(curStr, colL, y64, 7);   // font 7 is 48px tall -- keep clear of the label below
-  tft.drawString(grillStr, colR, y64, 7);
+  tft.drawString(grillStr, colR, y64, 7);  // font 7 is 48px tall -- keep clear of the label below
+  drawProbeTemp(snap);
 
   // Bold white-on-black (vs. a pastel fill/text pair) so the target stays readable
   // whether or not invert-colours is on -- a full invert just swaps black and white.
@@ -1760,7 +1788,7 @@ static String htmlHead(const String &title) {
           "main{max-width:480px;margin:0 auto;position:relative}"
           "h1{font-size:20px}label{display:block;margin-top:14px;color:var(--muted);font-size:13px}"
           ".muted{color:var(--muted);font-size:13px}"
-          "input[type=text],input[type=password],textarea,select{width:100%;box-sizing:border-box;padding:8px;margin-top:4px;"
+          "input[type=text],input[type=password],input[type=number],textarea,select{width:100%;box-sizing:border-box;padding:8px;margin-top:4px;"
           "border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg)}"
           "textarea{font-family:monospace;font-size:12px}"
           "button,input[type=submit]{margin-top:16px;padding:10px 16px;border:0;border-radius:6px;"
@@ -1846,6 +1874,8 @@ static void handleRoot() {
   html += "</div>";
   html += "<div class='row'><input type='checkbox' name='flip' id='flip'" + String(cfg.flipped ? " checked" : "") + "><label for='flip' style='margin:0'>Rotate screen 180&deg;</label></div>";
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
+  html += "<label>Probe turns amber within this many degrees below target (green further below, blinking red above target)</label>"
+          "<input type='number' name='warnDeg' min='0' max='200' value='" + String(cfg.warnDeg) + "'>";
   html += "<input type='submit' value='Save'></form>";
 
   html += "<form method='POST' action='/recalibrate' onsubmit=\"return confirm('Restart and recalibrate the touch screen now?')\">"
@@ -1883,6 +1913,7 @@ static void handleSettingsPost() {
   if (web.hasArg("tmRegion") && web.arg("tmRegion").length()) cfg.tmRegion = web.arg("tmRegion");
   if (web.hasArg("tmCert") && web.arg("tmCert").length()) cfg.tmClientCert = web.arg("tmCert");
   if (web.hasArg("tmKey") && web.arg("tmKey").length()) cfg.tmClientKey = web.arg("tmKey");
+  if (web.hasArg("warnDeg") && web.arg("warnDeg").length()) cfg.warnDeg = constrain(web.arg("warnDeg").toInt(), 0, 200);
   // Only touch these when the real settings form was submitted (it carries this hidden
   // marker) -- an absent checkbox field is indistinguishable from an unchecked one, so a
   // one-off POST of just e.g. "mode=standalone" (as used for testing) would otherwise
@@ -2436,6 +2467,24 @@ void loop() {
       lastForced = millis();
     } else if (cfg.tmMode == "standalone") {
       drawTmStatusLine(false);  // only repaints its own strip, and only when the text changed
+    }
+  }
+  // Over target: blink the probe number, on/off every half second. Only the number's own
+  // strip is repainted, and only when the phase flips.
+  static uint32_t lastBlinkCheck = 0;
+  if (!keypadOpen && millis() - lastBlinkCheck >= 50) {
+    lastBlinkCheck = millis();
+    static CookStatus snap;  // only the two temperatures are filled in or needed here
+    xSemaphoreTake(stateMutex, portMAX_DELAY);
+    snap.current = cook.current;
+    snap.target = cook.target;
+    xSemaphoreGive(stateMutex);
+    bool blink;
+    probeColor(snap, blink);
+    bool phase = blink ? (millis() / 500) % 2 == 0 : true;
+    if (phase != probeBlinkOn) {
+      probeBlinkOn = phase;
+      drawProbeTemp(snap);
     }
   }
 

@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9"
+#define FW_VERSION "0.9.1"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -469,6 +469,8 @@ struct CookStatus {
   float target = NAN;
   float grill = NAN;
   float remainingSec = NAN;
+  float probeBattery = NAN;  // %, standalone mode only (NAN = not reported, e.g. probe docked)
+  float baseBattery = NAN;   // %, standalone mode only
   String cookState = "unknown";
   uint32_t lastOkMs = 0;
 };
@@ -1143,8 +1145,13 @@ static void tmMqttMessageCallback(char *topic, byte *payload, unsigned int lengt
     String cookUuid = p0["cookUuid"] | "";
     String cookingMode = p0["cookingMode"] | "";
     String startClient = p0["startClient"] | "";
+    // Probe battery is dropped from the report while the probe sits in the base.
+    float probeBattery = p0["batteryValue"].isNull() ? NAN : p0["batteryValue"].as<float>();
+    float baseBattery = cmdData["batteryValue"].isNull() ? NAN : cmdData["batteryValue"].as<float>();
 
     xSemaphoreTake(stateMutex, portMAX_DELAY);
+    cook.probeBattery = probeBattery;
+    cook.baseBattery = baseBattery;
     if (probeColor.length()) tm.probeColor = probeColor;
     // A docked probe drops cookUuid from the report: that means no cook is running, so
     // forget the old one rather than mutate a cook that's already over.
@@ -1574,7 +1581,7 @@ static void drawCookScreen() {
   tft.fillScreen(C_BG);
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString(HOSTNAME ".local", 6, 4, 2);
+  tft.drawString(HOSTNAME ".local  " + WiFi.localIP().toString(), 6, 4, 2);
   tft.setTextDatum(TR_DATUM);
   tft.drawString("v" FW_VERSION, W - 16, 4, 2);
   uint16_t dot = (millis() - snap.lastOkMs < 15000) ? C_GOOD : C_BAD;
@@ -1586,7 +1593,7 @@ static void drawCookScreen() {
   int colL = W / 4, colR = (3 * W) / 4;
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString("CURRENT", colL, y24, 2);
+  tft.drawString("PROBE", colL, y24, 2);
   tft.drawString("GRILL", colR, y24, 2);
   tft.setTextColor(C_TEXT, C_BG);
   String curStr = isnan(snap.current) ? "--" : String((int)roundf(snap.current));
@@ -1600,6 +1607,22 @@ static void drawCookScreen() {
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString("TARGET (tap)", targetBox.x + targetBox.w / 2, targetBox.y - 10, 1);
+
+  // Battery levels in the free space either side of the target box (standalone mode
+  // only -- HA mode doesn't read them). The probe's level disappears while it's docked.
+  if (cfg.tmMode == "standalone") {
+    int bxL = targetBox.x / 2, bxR = targetBox.x + targetBox.w + (W - targetBox.x - targetBox.w) / 2;
+    int byLabel = targetBox.y + 10, byVal = targetBox.y + targetBox.h - 18;
+    auto pct = [](float v) { return isnan(v) ? String("--") : String((int)roundf(v)) + "%"; };
+    auto pctColor = [](float v) { return isnan(v) ? C_LABEL : (v <= 20 ? C_BAD : (v <= 40 ? C_WARN : C_TEXT)); };
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("PROBE BATT", bxL, byLabel, 2);
+    tft.drawString("BASE BATT", bxR, byLabel, 2);
+    tft.setTextColor(pctColor(snap.probeBattery), C_BG);
+    tft.drawString(pct(snap.probeBattery), bxL, byVal, 4);
+    tft.setTextColor(pctColor(snap.baseBattery), C_BG);
+    tft.drawString(pct(snap.baseBattery), bxR, byVal, 4);
+  }
 
   uint16_t bannerColor = C_LABEL;
   String banner = cookStateLabel(snap.cookState, bannerColor);
@@ -1748,20 +1771,29 @@ static void handleRoot() {
   html += htmlHead("ThermoMaven Display");
   html += "<h1>ThermoMaven Display</h1>";
   html += "<div class='card'>WiFi: " + htmlEscape(WiFi.SSID()) + " (" + WiFi.localIP().toString() + ")<br>";
-  html += (standalone ? "ThermoMaven: " : "Home Assistant: ") + haState + "<br>";
-  html += "Current / target: " + (isnan(snap.current) ? String("--") : String(snap.current, 1)) + " / " +
+  if (standalone) html += String("ThermoMaven: ") + (tmIsLive() ? "connected" : "connecting...") + "<br>";
+  else html += "Home Assistant: " + haState + "<br>";
+  html += "Probe / target: " + (isnan(snap.current) ? String("--") : String(snap.current, 1)) + " / " +
           (isnan(snap.target) ? String("--") : String(snap.target, 1)) + " &deg;F<br>";
   html += "Grill temp: " + (isnan(snap.grill) ? String("--") : String(snap.grill, 1)) + " &deg;F<br>";
+  if (standalone) {
+    auto pct = [](float v) { return isnan(v) ? String("--") : String((int)roundf(v)) + "%"; };
+    html += "Battery: probe " + pct(snap.probeBattery) + ", base " + pct(snap.baseBattery) + "<br>";
+  }
   html += "Cooking state: " + htmlEscape(snap.cookState) + "<br>";
   String eta = remainingLabel(snap.remainingSec);
   html += (eta.length() ? htmlEscape(eta) : String("Est. done: --")) + "<br>";
   html += "Firmware v" FW_VERSION "</div>";
 
   html += "<form method='POST' action='/settings'><input type='hidden' name='formSave' value='1'>";
-  html += "<label>Data source</label><select name='mode'>"
+  html += "<label>Data source</label><select name='mode' id='mode' onchange=\"document.getElementById('haF').style.display="
+          "this.value=='ha'?'':'none';document.getElementById('tmF').style.display=this.value=='ha'?'none':''\">"
           "<option value='ha'" + String(cfg.tmMode == "ha" ? " selected" : "") + ">Home Assistant</option>"
-          "<option value='standalone'" + String(cfg.tmMode == "standalone" ? " selected" : "") +
-          ">Standalone (ThermoMaven cloud, work in progress)</option></select>";
+          "<option value='standalone'" + String(standalone ? " selected" : "") +
+          ">Standalone (ThermoMaven cloud)</option></select>";
+  // Only the selected mode's fields are shown. Hidden fields are still submitted
+  // unchanged, and the blank-means-keep rules in handleSettingsPost() protect secrets.
+  html += String("<div id='haF'") + (standalone ? " style='display:none'" : "") + ">";
   html += "<label>Home Assistant base URL</label><input type='text' name='haUrl' value='" + htmlEscape(cfg.haUrl) + "'>";
   html += "<label>Long-lived access token (leave blank to keep the current one)</label>"
           "<input type='password' name='haTok' placeholder='" + String(cfg.haToken.length() ? "(unchanged)" : "paste a token") + "'>";
@@ -1769,7 +1801,8 @@ static void handleRoot() {
   html += "<label>Cooking-state sensor entity id (optional)</label><input type='text' name='cookEnt' value='" + htmlEscape(cfg.cookStateEntity) + "'>";
   html += "<label>Grill temp sensor entity id (optional)</label><input type='text' name='grillEnt' value='" + htmlEscape(cfg.grillEntity) + "'>";
   html += "<label>Remaining cook time sensor entity id, in seconds (optional)</label><input type='text' name='remEnt' value='" + htmlEscape(cfg.remainingEntity) + "'>";
-  html += "<label>ThermoMaven account email (standalone mode, work in progress)</label>"
+  html += String("</div><div id='tmF'") + (standalone ? "" : " style='display:none'") + ">";
+  html += "<label>ThermoMaven account email</label>"
           "<input type='text' name='tmEmail' value='" + htmlEscape(cfg.tmEmail) + "'>";
   html += "<label>ThermoMaven account password (leave blank to keep the current one)</label>"
           "<input type='password' name='tmPass' placeholder='" + String(cfg.tmPassword.length() ? "(unchanged)" : "") + "'>";
@@ -1784,6 +1817,7 @@ static void handleRoot() {
           "<textarea name='tmKey' rows='6' style='width:100%;box-sizing:border-box;margin-top:4px;"
           "font-family:monospace;font-size:12px;border:1px solid #2c3440;border-radius:6px;"
           "background:#1a2029;color:#e6e9ef' placeholder='-----BEGIN PRIVATE KEY-----'></textarea>";
+  html += "</div>";
   html += "<div class='row'><input type='checkbox' name='flip' id='flip'" + String(cfg.flipped ? " checked" : "") + "><label for='flip' style='margin:0'>Rotate screen 180&deg;</label></div>";
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
   html += "<input type='submit' value='Save'></form>";
@@ -1793,7 +1827,7 @@ static void handleRoot() {
   html += "<p><a href='/update'>Firmware update (OTA)</a>"
           " &middot; <a href='/share'>Share screen (social media)</a> &middot; <a href='/screen.bmp'>Raw screen mirror</a>"
           "</p>";
-  html += "<p><a href='/debug/tmlogin'>Test ThermoMaven cloud login</a> (standalone mode)</p>";
+  if (standalone) html += "<p><a href='/debug/tmlogin'>Test ThermoMaven cloud login</a></p>";
   html += "</main></body></html>";
   web.send(200, "text/html", html);
 }
@@ -2353,6 +2387,8 @@ void loop() {
     bool changed = !haveLastDrawn || floatChanged(snap.current, lastDrawn.current) ||
                    floatChanged(snap.target, lastDrawn.target) || floatChanged(snap.grill, lastDrawn.grill) ||
                    floatChanged(snap.remainingSec, lastDrawn.remainingSec) ||
+                   floatChanged(snap.probeBattery, lastDrawn.probeBattery) ||
+                   floatChanged(snap.baseBattery, lastDrawn.baseBattery) ||
                    snap.cookState != lastDrawn.cookState || snap.haOk != lastDrawn.haOk;
     static uint32_t lastForced = 0;
     bool forced = millis() - lastForced > 4000;

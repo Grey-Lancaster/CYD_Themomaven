@@ -16,10 +16,27 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Released boards. Plain ESP32 (4MB flash), partitions.csv: bootloader at 0x1000,
-        # partition table at 0x8000, otadata (boot_app0) at 0xe000, app at 0x10000; no SPIFFS.
-        # cyd40 = Freenove 4.0" (ST7796), cyd = 2.8" yellow CYD (ILI9341).
-        env: [cyd40, cyd]
+        # Released boards. Partition table (0x8000) and otadata/boot_app0 (0xe000) sit at the
+        # same offsets on every chip here; only the bootloader offset, chip name and flash
+        # settings passed to esptool differ between the plain-ESP32 boards and the ESP32-S3 one.
+        # cyd40 = Freenove 4.0" (ST7796, plain ESP32), cyd = 2.8" yellow CYD (ILI9341, plain ESP32),
+        # freenove4 = Freenove FNK0104S 4.0" (ST7796, ESP32-S3 -- bootloader at 0x0, not 0x1000).
+        include:
+          - env: cyd40
+            chip: esp32
+            bootloader_offset: "0x1000"
+            flash_freq: 40m
+            flash_size: 4MB
+          - env: cyd
+            chip: esp32
+            bootloader_offset: "0x1000"
+            flash_freq: 40m
+            flash_size: 4MB
+          - env: freenove4
+            chip: esp32s3
+            bootloader_offset: "0x0"
+            flash_freq: 80m
+            flash_size: 16MB
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,10 +69,10 @@ jobs:
           BOOT=$(find ~/.platformio/packages/framework-arduinoespressif32 -name boot_app0.bin | head -1)
           # The merged file is flashed at offset 0 (web installer / esptool); the update
           # file is the app alone, for the board's own /update page.
-          esptool.py --chip esp32 merge_bin \
+          esptool.py --chip ${{ matrix.chip }} merge_bin \
             -o dist/ThermoMaven-${{ matrix.env }}-factory.bin \
-            --flash_mode dio --flash_freq 40m --flash_size 4MB \
-            0x1000 $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT" 0x10000 $B/firmware.bin
+            --flash_mode dio --flash_freq ${{ matrix.flash_freq }} --flash_size ${{ matrix.flash_size }} \
+            ${{ matrix.bootloader_offset }} $B/bootloader.bin 0x8000 $B/partitions.bin 0xe000 "$BOOT" 0x10000 $B/firmware.bin
           cp $B/firmware.bin dist/ThermoMaven-${{ matrix.env }}-update.bin
           ls -l dist
 
@@ -89,6 +106,7 @@ jobs:
             Supported boards:
             - **Freenove ESP32 Display 4.0-inch** (plain ESP32, ST7796 480×320, resistive touch): files `ThermoMaven-cyd40-*`.
             - **2.8-inch yellow Cheap Yellow Display** (ESP32-2432S028, ILI9341 320×240): files `ThermoMaven-cyd-*`.
+            - **Freenove FNK0104S 4.0-inch ESP32-S3 Display** (ESP32-S3, ST7796 480×320, capacitive touch): files `ThermoMaven-freenove4-*`.
 
             ## Files in this release
 
@@ -96,6 +114,20 @@ jobs:
               Or: `esptool.py --chip esp32 write_flash 0x0 ThermoMaven-<board>-factory.bin`
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
+
+            ## New in 0.9.10
+
+            - **The Freenove FNK0104S 4.0-inch ESP32-S3 display is now supported** (in the web
+              installer too): capacitive touch, no calibration needed.
+            - Fixed a screen flicker during live updates (the cook screen was clearing and
+              redrawing the whole panel on every poll tick instead of just the changed values).
+            - Fixed a standalone-mode reconnect bug where a connection that received one
+              unhelpful message could get stuck waiting forever instead of retrying after 45s.
+
+            ## New in 0.9.9
+
+            - The screen shows "charging" under BASE BATT while the base is plugged in.
+            - A probe or base battery at 20% or below blinks red.
 
             ## New in 0.9.8
 

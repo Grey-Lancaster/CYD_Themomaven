@@ -1,0 +1,10 @@
+# Freenove FNK0104S 4.0" ESP32-S3 (16 MB flash). Two 2.5 MB OTA app slots for the
+# /update page -- same nvs/otadata/app0 offsets as this project's other boards' 4 MB
+# partitions.csv, just more room per slot since this board's flash is much bigger.
+# Scheme taken from this user's CYD-PhotoFrame project (2-Freenove4/partitions.csv),
+# confirmed working on this exact board.
+# Name,   Type, SubType, Offset,  Size,     Flags
+nvs,      data, nvs,     0x9000,  0x5000,
+otadata,  data, ota,     0xe000,  0x2000,
+app0,     app,  ota_0,   0x10000, 0x280000,
+app1,     app,  ota_1,   0x290000,0x280000,

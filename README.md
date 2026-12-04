@@ -1,8 +1,8 @@
 # CYD ThermoMaven Display
 
-A desk display for a [ThermoMaven](https://www.thermomaven.com/) G1 meat thermometer on a
-~$15 ESP32 "Cheap Yellow Display" (CYD) board: current probe temperature, target
-temperature and cooking state, with a tap on the target to change it.
+A desk display for a [ThermoMaven](https://www.thermomaven.com/) G1 meat thermometer on an
+ESP32 "Cheap Yellow Display" (CYD) or Freenove display board: current probe temperature,
+target temperature and cooking state, with a tap on the target to change it.
 
 ![The display on the Freenove 4-inch board, in standalone mode](docs/screenshot.png)
 
@@ -128,5 +128,15 @@ unaffected either way.
 
 ## Pins / board
 
-Standard 2.8" CYD (ESP32-2432S028R): ILI9341 320x240 display over SPI, resistive
-XPT2046 touch on its own pins. See `platformio.ini` for the exact wiring.
+Three boards are supported, selected by PlatformIO environment (`pio run -e <env>`):
+
+- **`cyd`** -- standard 2.8" CYD (ESP32-2432S028R): ILI9341 320x240 display over SPI,
+  resistive XPT2046 touch on its own pins.
+- **`cyd40`** -- Freenove 4.0" LCD Display, ESP32-32E: ST7796 480x320 display, resistive
+  XPT2046 touch sharing the TFT's own SPI bus (not on dedicated pins like `cyd`).
+- **`freenove4`** -- Freenove FNK0104S 4.0" ESP32-S3 display (ESP32-S3-WROOM-1-N16R8, 8MB
+  octal PSRAM, 16MB flash): same ST7796 480x320 panel as `cyd40`, but a different chip
+  (ESP32-S3, not plain ESP32) with capacitive FT6336U touch over I2C instead of resistive
+  touch -- no calibration needed, since it reports absolute panel coordinates directly.
+
+See `platformio.ini` for the exact wiring (SPI/I2C pins, flash settings) for each board.

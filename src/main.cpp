@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.1"
+#define FW_VERSION "0.9.2"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -1746,17 +1746,30 @@ static String htmlHead(const String &title) {
   String html;
   html += "<!doctype html><html><head><meta charset='utf-8'>"
           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-          "<title>" + title + "</title><style>"
-          "body{font:16px/1.5 system-ui,sans-serif;background:#11151c;color:#e6e9ef;margin:0;padding:16px}"
-          "main{max-width:480px;margin:0 auto}"
-          "h1{font-size:20px}label{display:block;margin-top:14px;color:#9aa3b2;font-size:13px}"
-          "input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:8px;margin-top:4px;"
-          "border:1px solid #2c3440;border-radius:6px;background:#1a2029;color:#e6e9ef}"
+          "<title>" + title + "</title>"
+          // Light/dark choice lives in the browser (localStorage), applied before first
+          // paint so the page doesn't flash the other theme on load.
+          "<script>if(localStorage.theme=='light')document.documentElement.dataset.theme='light';"
+          "function toggleTheme(){var l=document.documentElement.dataset.theme!='light';"
+          "document.documentElement.dataset.theme=l?'light':'';localStorage.theme=l?'light':'dark'}</script><style>"
+          ":root{--bg:#11151c;--fg:#e6e9ef;--muted:#9aa3b2;--panel:#1a2029;--line:#2c3440;--link:#2aa8ec}"
+          "[data-theme=light]{--bg:#f4f6f9;--fg:#1b2330;--muted:#5b6575;--panel:#fff;--line:#cfd6e0;--link:#0b74b8}"
+          "body{font:16px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:16px}"
+          "main{max-width:480px;margin:0 auto;position:relative}"
+          "h1{font-size:20px}label{display:block;margin-top:14px;color:var(--muted);font-size:13px}"
+          ".muted{color:var(--muted);font-size:13px}"
+          "input[type=text],input[type=password],textarea,select{width:100%;box-sizing:border-box;padding:8px;margin-top:4px;"
+          "border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--fg)}"
+          "textarea{font-family:monospace;font-size:12px}"
           "button,input[type=submit]{margin-top:16px;padding:10px 16px;border:0;border-radius:6px;"
           "background:#2aa8ec;color:#06202d;font-weight:600;cursor:pointer}"
+          "button.theme{position:absolute;top:0;right:0;margin:0;padding:6px 10px;font-size:13px;"
+          "background:var(--panel);color:var(--fg);border:1px solid var(--line)}"
           ".row{display:flex;align-items:center;gap:8px;margin-top:10px}"
-          ".card{background:#1a2029;border:1px solid #2c3440;border-radius:8px;padding:14px;margin-top:16px}"
-          "a{color:#2aa8ec}</style></head><body><main>";
+          ".row input{width:auto}"
+          ".card{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-top:16px}"
+          "a{color:var(--link)}</style></head><body><main>"
+          "<button class='theme' type='button' onclick='toggleTheme()'>Light / dark</button>";
   return html;
 }
 
@@ -1809,14 +1822,10 @@ static void handleRoot() {
   html += "<label>ThermoMaven account region (e.g. US, UK, DE)</label><input type='text' name='tmRegion' value='" + htmlEscape(cfg.tmRegion) + "'>";
   html += "<label>MQTT client certificate, PEM (one-time setup, see README) -- leave blank to keep the current one"
           " (" + String(cfg.tmClientCert.length() ? "saved" : "not set") + ")</label>"
-          "<textarea name='tmCert' rows='6' style='width:100%;box-sizing:border-box;margin-top:4px;"
-          "font-family:monospace;font-size:12px;border:1px solid #2c3440;border-radius:6px;"
-          "background:#1a2029;color:#e6e9ef' placeholder='-----BEGIN CERTIFICATE-----'></textarea>";
+          "<textarea name='tmCert' rows='6' placeholder='-----BEGIN CERTIFICATE-----'></textarea>";
   html += "<label>MQTT client private key, PEM -- leave blank to keep the current one"
           " (" + String(cfg.tmClientKey.length() ? "saved" : "not set") + ")</label>"
-          "<textarea name='tmKey' rows='6' style='width:100%;box-sizing:border-box;margin-top:4px;"
-          "font-family:monospace;font-size:12px;border:1px solid #2c3440;border-radius:6px;"
-          "background:#1a2029;color:#e6e9ef' placeholder='-----BEGIN PRIVATE KEY-----'></textarea>";
+          "<textarea name='tmKey' rows='6' placeholder='-----BEGIN PRIVATE KEY-----'></textarea>";
   html += "</div>";
   html += "<div class='row'><input type='checkbox' name='flip' id='flip'" + String(cfg.flipped ? " checked" : "") + "><label for='flip' style='margin:0'>Rotate screen 180&deg;</label></div>";
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
@@ -2098,8 +2107,8 @@ static void handleShare() {
   html += "<div class='card' style='padding:0;overflow:hidden'>"
           "<img id='shot' src='/screen.bmp' style='display:block;width:100%;image-rendering:pixelated' "
           "onload=\"document.getElementById('ts').textContent=new Date().toLocaleTimeString()\"></div>";
-  html += "<p style='color:#9aa3b2;font-size:13px'>Last updated <span id='ts'>just now</span> &middot; "
-          "Current " + (isnan(snap.current) ? String("--") : String(snap.current, 0)) + "&deg;F, target " +
+  html += "<p class='muted'>Last updated <span id='ts'>just now</span> &middot; "
+          "Probe " + (isnan(snap.current) ? String("--") : String(snap.current, 0)) + "&deg;F, target " +
           (isnan(snap.target) ? String("--") : String(snap.target, 0)) + "&deg;F</p>";
   html += "<p><a href='/screen.bmp' download='thermomaven.bmp'>Save image</a> &middot; "
           "<a href=\"javascript:document.getElementById('shot').src='/screen.bmp?'+Date.now()\">Refresh</a> "
@@ -2142,6 +2151,15 @@ static void handleScreenBmp() {
     tft.readRect(0, y, W, 1, rowPix);
     for (int x = 0; x < W; x++) {
       uint16_t p = rowPix[x];
+#ifdef BOARD_CYD40
+      // The ST7796's readback arrives one bit late: TFT_eSPI hands back each pixel's two
+      // bytes (byte-swapped for pushRect) shifted right by one bit, with the next pixel's
+      // top bit missing from its bottom. Undo both, or grey labels come out near-black,
+      // green red and orange blue.
+      auto unswap = [](uint16_t v) { return (uint16_t)((v >> 8) | (v << 8)); };
+      uint16_t next = (x + 1 < W) ? unswap(rowPix[x + 1]) : 0;
+      p = (uint16_t)((unswap(p) << 1) | (next >> 15));
+#endif
       uint8_t r = (p >> 11) & 0x1F, g = (p >> 5) & 0x3F, b = p & 0x1F;
       uint8_t r8 = (r * 255) / 31, g8 = (g * 255) / 63, b8 = (b * 255) / 31;
       // readRect() returns raw GRAM content, which does not reflect the ILI9341's

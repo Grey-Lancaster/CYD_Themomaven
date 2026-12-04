@@ -97,6 +97,14 @@ jobs:
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
 
+            ## New in 0.9.8
+
+            - **Get certificate automatically**: one button on the web page sets up standalone mode's
+              MQTT certificate. No more `openssl` (the browser needs internet access; the copy-and-paste
+              boxes are still there under "Or paste them by hand").
+            - The setup screen says what's still missing: ThermoMaven login, certificate, or Home
+              Assistant token.
+
             ## New in 0.9.7
 
             - **2.8-inch CYD: the WiFi setup screens respond to taps** (0.9.6's 2.8-inch build ignored

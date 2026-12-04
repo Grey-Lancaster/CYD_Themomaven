@@ -97,9 +97,15 @@ jobs:
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
 
-            ## What's in 0.9
+            ## New in 0.9.2
 
-            First public release.
+            - The screen labels the probe reading "PROBE" and shows the probe and base battery
+              levels in standalone mode, plus the display's IP address in the header.
+            - The standalone web page hides the Home Assistant settings.
+            - Light / dark theme button on the web pages.
+            - The `/share` screen mirror now shows the 4-inch screen's true colours.
+
+            ## Features
 
             - Shows the ThermoMaven probe's current, grill and target temperatures, cook state and
               estimated finish time. Tap the target to change it.

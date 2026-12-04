@@ -11,9 +11,9 @@ temperature and cooking state, with a tap on the target to change it.
 It has two data-source modes, picked on the settings page:
 - **Home Assistant** (the default) -- talks to HA's local REST API, via the fixed
   [ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha) integration.
-- **Standalone** (work in progress) -- talks to the ThermoMaven cloud account directly,
-  no Home Assistant required. See [Standalone mode](#standalone-mode-work-in-progress)
-  below for what currently works.
+- **Standalone** -- talks to the ThermoMaven cloud account directly, no Home Assistant
+  required: live probe/grill/target temperatures, probe and base battery levels, and
+  target changes from the touch screen. See [Standalone mode](#standalone-mode) below.
 
 ## Install
 
@@ -67,14 +67,19 @@ CYD-PhotoFrame) can take this firmware from its own `/update` page instead -- it
 the same OTA partition layout, so WiFi and touch calibration carry over without a USB
 reflash.
 
-## Standalone mode (work in progress)
+## Standalone mode
 
 Reverse-engineered from [djiesr/ThermoMaven-ha](https://github.com/djiesr/ThermoMaven-ha),
 the same integration Home Assistant mode depends on. Switch **Data source** to
 **Standalone** on the settings page and fill in your ThermoMaven account email,
 password, and region (US, UK, DE, etc.).
 
-What works today:
+It takes about 20 seconds after power-on to connect (the screen counts down, then shows
+"ThermoMaven connected"). Tapping the target sends the new temperature to the running
+cook through ThermoMaven's REST command API; the live link drops for a few seconds while
+it does, then reconnects.
+
+How it works:
 - Login and device discovery over ThermoMaven's plain REST API.
 - `/debug/tmlogin` forces a fresh login + device lookup and reports exactly what
   happened (useful for checking your account credentials are right).

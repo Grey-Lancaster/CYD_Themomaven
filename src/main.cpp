@@ -1664,7 +1664,7 @@ static void drawCookScreen() {
 #ifdef BOARD_CYD40
     int byLabel = targetBox.y + 10, byVal = targetBox.y + targetBox.h - 18;
 #else
-    int byLabel = targetBox.y + 10, byVal = targetBox.y + targetBox.h - 12;
+    int byLabel = targetBox.y + 10, byVal = targetBox.y + targetBox.h - 10;
 #endif
     auto pct = [](float v) { return isnan(v) ? String("--") : String((int)roundf(v)) + "%"; };
     auto pctColor = [](float v) { return isnan(v) ? C_LABEL : (v <= 20 ? C_BAD : (v <= 40 ? C_WARN : C_TEXT)); };

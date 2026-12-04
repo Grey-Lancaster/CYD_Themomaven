@@ -18,8 +18,8 @@ It has two data-source modes, picked on the settings page:
 ## Install
 
 **Easiest: the [web installer](https://grey-lancaster.github.io/Thermomaven/)** -- Chrome or Edge
-on a computer, board plugged in by USB, click Install. Releases are for the **Freenove ESP32
-Display 4.0-inch** (`cyd40`) only; the 2.8" CYD build (`cyd`) is not supported yet.
+on a computer, board plugged in by USB, click Install. Releases cover the **Freenove ESP32
+Display 4.0-inch** (`cyd40`) and the **2.8" yellow CYD** (ESP32-2432S028, `cyd`).
 
 Every [release](https://github.com/Grey-Lancaster/Thermomaven/releases/latest) also has, per board:
 - `ThermoMaven-<board>-factory.bin` -- the complete image, flashed at offset 0

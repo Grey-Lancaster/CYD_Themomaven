@@ -18,9 +18,8 @@ jobs:
       matrix:
         # Released boards. Plain ESP32 (4MB flash), partitions.csv: bootloader at 0x1000,
         # partition table at 0x8000, otadata (boot_app0) at 0xe000, app at 0x10000; no SPIFFS.
-        # The 2.8" CYD (env "cyd") still builds locally but has never been shown working on
-        # a real board, so it isn't released.
-        env: [cyd40]
+        # cyd40 = Freenove 4.0" (ST7796), cyd = 2.8" yellow CYD (ILI9341).
+        env: [cyd40, cyd]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -87,15 +86,23 @@ jobs:
 
             Use **Chrome or Edge on a computer**, plug the display in by USB and click **Install**.
 
-            Supported board: the **Freenove ESP32 Display 4.0-inch** (plain ESP32, ST7796 480×320,
-            resistive touch; build `cyd40`). The 2.8-inch CYD is not supported yet.
+            Supported boards:
+            - **Freenove ESP32 Display 4.0-inch** (plain ESP32, ST7796 480×320, resistive touch): files `ThermoMaven-cyd40-*`.
+            - **2.8-inch yellow Cheap Yellow Display** (ESP32-2432S028, ILI9341 320×240): files `ThermoMaven-cyd-*`.
 
             ## Files in this release
 
             - **`*-factory.bin`**: the complete image. This is what the installer flashes (offset 0).
-              Or: `esptool.py --chip esp32 write_flash 0x0 ThermoMaven-cyd40-factory.bin`
+              Or: `esptool.py --chip esp32 write_flash 0x0 ThermoMaven-<board>-factory.bin`
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
+
+            ## New in 0.9.6
+
+            - **The 2.8-inch yellow CYD is now supported** (in the web installer too), with its own
+              spacing so labels don't crowd, and a correct `/share` screen mirror.
+            - Probe and grill temperatures show tenths of a degree (e.g. 75.2).
+            - After you set a new target on the touch screen, it shows straight away.
 
             ## New in 0.9.4
 

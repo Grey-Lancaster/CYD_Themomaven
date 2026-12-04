@@ -97,6 +97,13 @@ jobs:
             - **`*-update.bin`**: firmware only, for a display that is already running: open
               `http://thermomaven.local/update` and upload it. Keeps your WiFi and settings.
 
+            ## New in 0.9.4
+
+            - The probe temperature is green while well below target, amber within 25 degrees of
+              it (adjustable on the web page), and blinks red once it's above target.
+            - Light screen theme: the "Light screen" / "Dark screen" button on the web page switches
+              the display, and the web page follows the same setting.
+
             ## New in 0.9.2
 
             - The screen labels the probe reading "PROBE" and shows the probe and base battery

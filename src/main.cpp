@@ -37,7 +37,7 @@
 #include <mbedtls/platform.h>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.4"
+#define FW_VERSION "0.9.5"
 #define HOSTNAME "thermomaven"
 // cyd40's panel is physically 480x320 (3:2); the original board (and this UI's original
 // design) is 320x240 (4:3). Rather than letterbox the smaller layout inside the bigger
@@ -1581,17 +1581,20 @@ static void drawTmStatusLine(bool force) {
 }
 
 // Probe temperature colour: green while well below target, amber within cfg.warnDeg
-// degrees of it, and blinking red once it's above target (compared as the whole
-// degrees shown, so "160" against a 160 target isn't called over).
+// degrees of it, and blinking red once it's above target (compared in the tenths of a
+// degree shown, so "160.0" against a 160 target isn't called over).
 static bool probeBlinkOn = true;
 static uint16_t probeColor(const CookStatus &s, bool &blink) {
   blink = false;
   if (isnan(s.current) || isnan(s.target)) return C_TEXT;
-  int cur = (int)roundf(s.current), tgt = (int)roundf(s.target);
+  long cur = lroundf(s.current * 10), tgt = lroundf(s.target * 10);
   if (cur > tgt) { blink = true; return C_BAD; }
-  if (tgt - cur <= cfg.warnDeg) return C_AMBER;
+  if (tgt - cur <= cfg.warnDeg * 10L) return C_AMBER;
   return C_GOOD;
 }
+
+// Temperatures are reported to a tenth of a degree; show them that way (font 7 has '.').
+static String tempStr(float v) { return isnan(v) ? String("--") : String(v, 1); }
 
 // Just the big probe number, so blinking doesn't repaint the whole screen.
 static void drawProbeTemp(const CookStatus &s) {
@@ -1602,7 +1605,7 @@ static void drawProbeTemp(const CookStatus &s) {
   if (blink && !probeBlinkOn) return;
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(color, C_BG);
-  tft.drawString(isnan(s.current) ? "--" : String((int)roundf(s.current)), colL, y64, 7);
+  tft.drawString(tempStr(s.current), colL, y64, 7);
 }
 
 static void drawCookScreen() {
@@ -1630,7 +1633,7 @@ static void drawCookScreen() {
   tft.drawString("PROBE", colL, y24, 2);
   tft.drawString("GRILL", colR, y24, 2);
   tft.setTextColor(C_TEXT, C_BG);
-  String grillStr = isnan(snap.grill) ? "--" : String((int)roundf(snap.grill));
+  String grillStr = tempStr(snap.grill);
   tft.drawString(grillStr, colR, y64, 7);  // font 7 is 48px tall -- keep clear of the label below
   drawProbeTemp(snap);
 

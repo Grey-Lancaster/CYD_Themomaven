@@ -1637,7 +1637,10 @@ static void drawSetupScreen() {
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString("or  http://" + WiFi.localIP().toString(), W / 2, H / 2 + 36, 2);
   tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString("and enter your ThermoMaven details.", W / 2, H / 2 + 62, 2);
+  const char *what = "and enter your ThermoMaven details.";
+  if (cfg.tmMode != "standalone") what = "and enter your Home Assistant token.";
+  else if (cfg.tmEmail.length() && cfg.tmPassword.length()) what = "and add the MQTT certificate and key.";
+  tft.drawString(what, W / 2, H / 2 + 62, 2);
 }
 
 static void drawCookScreen() {

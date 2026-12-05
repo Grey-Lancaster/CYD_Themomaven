@@ -39,7 +39,7 @@
 #include <vector>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.20"
+#define FW_VERSION "0.9.22"
 // Each board gets its own hostname so several can run on the network at once instead of
 // colliding over the same thermomaven.local name.
 #ifdef BOARD_FREENOVE4
@@ -89,6 +89,10 @@ struct Settings {
 #endif
   bool lightTheme = false;     // screen (and web page) light instead of dark
   int warnDeg = 25;            // probe shows amber within this many degrees below target
+  // For the graph's clock labels only -- the board has no other use for local time (the
+  // ThermoMaven API request signing that needs real time uses UTC straight from NTP).
+  // e.g. -300 for US Eastern Standard, -240 for Eastern Daylight.
+  int utcOffsetMin = 0;
   String haUrl = "http://homeassistant.local:8123";
   String haToken = "";
   String climateEntity = "climate.kitchen_thermomaven_g1_rmna_probe_1_control";
@@ -118,6 +122,7 @@ static void settingsLoad() {
   cfg.invertColors = prefs.getBool("inv", cfg.invertColors);
   cfg.lightTheme = prefs.getBool("light", cfg.lightTheme);
   cfg.warnDeg = prefs.getInt("warnDeg", cfg.warnDeg);
+  cfg.utcOffsetMin = prefs.getInt("utcOff", cfg.utcOffsetMin);
   cfg.haUrl = prefs.getString("haUrl", cfg.haUrl);
   cfg.haToken = prefs.getString("haTok", cfg.haToken);
   cfg.climateEntity = prefs.getString("climEnt", cfg.climateEntity);
@@ -139,6 +144,7 @@ static void settingsSave() {
   prefs.putBool("inv", cfg.invertColors);
   prefs.putBool("light", cfg.lightTheme);
   prefs.putInt("warnDeg", cfg.warnDeg);
+  prefs.putInt("utcOff", cfg.utcOffsetMin);
   prefs.putString("haUrl", cfg.haUrl);
   prefs.putString("haTok", cfg.haToken);
   prefs.putString("climEnt", cfg.climateEntity);
@@ -578,7 +584,7 @@ static SemaphoreHandle_t stateMutex;
 // buffer). 480 points = 8 hours, comfortably past the longest low-and-slow cooks
 // (brisket, pork shoulder) this is likely to see. RAM only -- a reboot loses it, same
 // as everything else in `cook`.
-struct HistSample { uint32_t sec; int16_t probe, grill, target; };  // sec = seconds since boot
+struct HistSample { uint32_t sec; int16_t probe, grill, target; };  // sec = real UTC epoch seconds
 static const int HIST_CAP = 480;
 static HistSample hist[HIST_CAP];
 static int histHead = 0, histCount = 0;  // histHead = next write slot (circular)
@@ -588,11 +594,18 @@ static int histHead = 0, histCount = 0;  // histHead = next write slot (circular
 static int16_t histEnc(float v) { return isnan(v) ? INT16_MIN : (int16_t)lroundf(v * 10); }
 static float histDec(int16_t v) { return v == INT16_MIN ? NAN : v / 10.0f; }
 
+// Needs real epoch time for the graph's clock labels -- stamping samples with millis()
+// uptime instead (as this did at first) can't be converted to a time of day at all. NTP
+// sync (configTime(), called once WiFi comes up) usually lands within a few seconds, so
+// skipping samples until then costs at most the first point or two, never the whole
+// buffer. Same "is it synced yet" check and threshold as tmEpochMs() above.
 static void histSample() {
+  time_t now = time(nullptr);
+  if (now < 1700000000) return;
   xSemaphoreTake(stateMutex, portMAX_DELAY);
   CookStatus snap = cook;
   xSemaphoreGive(stateMutex);
-  hist[histHead] = {(uint32_t)(millis() / 1000), histEnc(snap.current), histEnc(snap.grill), histEnc(snap.target)};
+  hist[histHead] = {(uint32_t)now, histEnc(snap.current), histEnc(snap.grill), histEnc(snap.target)};
   histHead = (histHead + 1) % HIST_CAP;
   if (histCount < HIST_CAP) histCount++;
 }
@@ -601,6 +614,21 @@ static void histSample() {
 static const HistSample &histAt(int i) {
   int start = (histHead - histCount + HIST_CAP) % HIST_CAP;
   return hist[(start + i) % HIST_CAP];
+}
+
+// For the device's own graph axis -- the web page's graph instead sends the browser raw
+// epoch seconds and lets it localize with the viewer's own timezone, which needs none of
+// this. gmtime_r() on the offset UTC time (rather than touching the C library's actual TZ)
+// keeps this independent of whatever, if anything, the rest of the firmware ever sets it to.
+static String clockLabel(uint32_t epochSec) {
+  time_t local = (time_t)epochSec + cfg.utcOffsetMin * 60L;
+  struct tm tmv;
+  gmtime_r(&local, &tmv);
+  int h = tmv.tm_hour % 12;
+  if (h == 0) h = 12;
+  char buf[8];
+  snprintf(buf, sizeof(buf), "%d:%02d%c", h, tmv.tm_min, tmv.tm_hour < 12 ? 'a' : 'p');
+  return String(buf);
 }
 
 // Separate from stateMutex: guards tmMqtt/tmTlsClient themselves (not just the fields
@@ -1961,7 +1989,7 @@ static void drawGraphScreen() {
   tft.setTextColor(C_TEXT, C_BG);
   tft.drawString("Temperature history", W / 2, 10, 2);
 
-  int plotX = 36, plotY = 46, plotW = W - plotX - 10, plotH = H - plotY - 34;
+  int plotX = 38, plotY = 46, plotW = W - plotX - 10, plotH = H - plotY - 48;
   auto noData = [&]() {
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(C_LABEL, C_BG);
@@ -1996,6 +2024,31 @@ static void drawGraphScreen() {
 
   tft.drawRect(plotX, plotY, plotW, plotH, C_LABEL);
 
+  // Temperature axis: hi/mid/lo gridlines with their value, faint so the two data lines
+  // stay the thing the eye catches.
+  tft.setTextDatum(MR_DATUM);
+  for (int i = 0; i <= 2; i++) {
+    float v = hi - (hi - lo) * i / 2.0f;
+    int gy = py(v);
+    if (i > 0 && i < 2) tft.drawFastHLine(plotX, gy, plotW, C_PANEL);
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString(String((int)roundf(v)), plotX - 4, gy, 1);
+  }
+
+  // Clock axis: oldest/middle/newest sample, same reasoning. Needs NTP synced (see
+  // histSample()) -- every stored sample already has a real epoch second, so no check
+  // needed here.
+  // Left/right-aligned at the two ends (a centered label there would run off the plot
+  // edge) -- only the middle one is actually centered on its gridline.
+  for (int i = 0; i <= 2; i++) {
+    uint32_t sec = oldestSec + span * i / 2;
+    int gx = px(sec);
+    if (i > 0 && i < 2) tft.drawFastVLine(gx, plotY, plotH, C_PANEL);
+    tft.setTextDatum(i == 0 ? TL_DATUM : (i == 2 ? TR_DATUM : TC_DATUM));
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString(clockLabel(sec), gx, plotY + plotH + 4, 1);
+  }
+
   if (!isnan(target)) {
     int ty = py(target);
     for (int dx = plotX; dx < plotX + plotW; dx += 8) tft.drawFastHLine(dx, ty, 4, C_LABEL);
@@ -2017,14 +2070,9 @@ static void drawGraphScreen() {
 
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_ORANGE, C_BG);
-  tft.drawString("PROBE", plotX, plotY + plotH + 8, 2);
+  tft.drawString("PROBE", plotX, plotY + plotH + 18, 2);
   tft.setTextColor(TFT_CYAN, C_BG);
-  tft.drawString("GRILL", plotX + 80, plotY + plotH + 8, 2);
-  tft.setTextDatum(TR_DATUM);
-  tft.setTextColor(C_LABEL, C_BG);
-  uint32_t spanMin = span / 60;
-  String spanLabel = spanMin < 60 ? (String(spanMin) + "m") : (String(spanMin / 60) + "h " + String(spanMin % 60) + "m");
-  tft.drawString("Last " + spanLabel, plotX + plotW, plotY + plotH + 8, 2);
+  tft.drawString("GRILL", plotX + 80, plotY + plotH + 18, 2);
 }
 
 static void openGraph() {
@@ -2285,6 +2333,9 @@ function autoCert(){
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
   html += "<label>Probe turns amber within this many degrees below target (green further below, blinking red above target)</label>"
           "<input type='number' name='warnDeg' min='0' max='200' value='" + String(cfg.warnDeg) + "'>";
+  html += "<label>Time zone, as minutes offset from UTC (for the graph's clock labels only -- e.g. -300 for US "
+          "Eastern Standard, -240 Eastern Daylight, -480/-420 Pacific)</label>"
+          "<input type='number' name='utcOff' min='-1440' max='1440' value='" + String(cfg.utcOffsetMin) + "'>";
   html += "<input type='submit' value='Save'></form>";
 
   html += "<form method='POST' action='/recalibrate' onsubmit=\"return confirm('Restart and recalibrate the touch screen now?')\">"
@@ -2332,6 +2383,7 @@ static void handleSettingsPost() {
   if (web.hasArg("tmCert") && web.arg("tmCert").length()) cfg.tmClientCert = web.arg("tmCert");
   if (web.hasArg("tmKey") && web.arg("tmKey").length()) cfg.tmClientKey = web.arg("tmKey");
   if (web.hasArg("warnDeg") && web.arg("warnDeg").length()) cfg.warnDeg = constrain(web.arg("warnDeg").toInt(), 0, 200);
+  if (web.hasArg("utcOff") && web.arg("utcOff").length()) cfg.utcOffsetMin = constrain(web.arg("utcOff").toInt(), -1440, 1440);
   // Only touch these when the real settings form was submitted (it carries this hidden
   // marker) -- an absent checkbox field is indistinguishable from an unchecked one, so a
   // one-off POST of just e.g. "mode=standalone" (as used for testing) would otherwise
@@ -2761,7 +2813,7 @@ static void handleHistory() {
   xSemaphoreGive(stateMutex);
   String out;
   out.reserve(histCount * 24 + 64);
-  out += "{\"interval\":60,\"nowSec\":" + String((uint32_t)(millis() / 1000)) +
+  out += "{\"interval\":60,\"nowSec\":" + String((uint32_t)time(nullptr)) +
          ",\"target\":" + (isnan(target) ? String("null") : String(target, 1));
   out += ",\"t\":[";
   for (int i = 0; i < histCount; i++) { if (i) out += ','; out += String(histAt(i).sec); }
@@ -2795,14 +2847,19 @@ static void handleGraphPage() {
           "<span style='color:#f90'>&#9644; Probe</span><span style='color:#0cc'>&#9644; Grill</span>"
           "<span id='span'></span></div></div>";
   html += "<p><a href='/'>Back</a></p>";
+  // Clock labels use the browser's own locale/timezone (toLocaleTimeString with no
+  // timezone argument) straight from the real epoch seconds /history reports -- unlike
+  // the device's own graph, which has no such thing and has to be told a UTC offset
+  // (the settings page's "Time zone" field) to show the same clock times on its screen.
   html += R"JS(<script>
 function fmtSpan(s){s=Math.round(s);var h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h?(h+'h '+m+'m'):(m+'m')}
+function fmtClock(epochSec){return new Date(epochSec*1000).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})}
 async function load(){
   var r=await fetch('/history'),d=await r.json();
-  var cv=document.getElementById('c'),ctx=cv.getContext('2d'),W=cv.width,H=cv.height,pad={l:40,r:10,t:10,b:28};
+  var cv=document.getElementById('c'),ctx=cv.getContext('2d'),W=cv.width,H=cv.height,pad={l:40,r:10,t:14,b:36};
   ctx.clearRect(0,0,W,H);
   var cs=getComputedStyle(document.documentElement);
-  var muted=cs.getPropertyValue('--muted').trim()||'#888';
+  var muted=cs.getPropertyValue('--muted').trim()||'#888',line=cs.getPropertyValue('--line').trim()||'#333';
   var n=d.t.length;
   document.getElementById('span').textContent=n?('Last '+fmtSpan(d.nowSec-d.t[0])):'';
   if(n<2){ctx.fillStyle=muted;ctx.font='14px sans-serif';ctx.fillText('Not enough data yet',pad.l,H/2);return}
@@ -2812,15 +2869,27 @@ async function load(){
   if(hi-lo<10){var m=(hi+lo)/2;lo=m-5;hi=m+5}
   var pd=(hi-lo)*0.08;lo-=pd;hi+=pd;
   var t0=d.t[0],span=Math.max(1,d.t[n-1]-t0);
-  function px(t){return pad.l+(t-t0)/span*(W-pad.l-pad.r)}
-  function py(v){return pad.t+(H-pad.t-pad.b)*(1-(v-lo)/(hi-lo))}
-  ctx.strokeStyle=muted;ctx.strokeRect(pad.l,pad.t,W-pad.l-pad.r,H-pad.t-pad.b);
-  ctx.fillStyle=muted;ctx.font='11px sans-serif';ctx.textAlign='right';
-  ctx.fillText(hi.toFixed(0)+'°',pad.l-4,pad.t+10);
-  ctx.fillText(lo.toFixed(0)+'°',pad.l-4,H-pad.b);
+  var plotW=W-pad.l-pad.r,plotH=H-pad.t-pad.b;
+  function px(t){return pad.l+(t-t0)/span*plotW}
+  function py(v){return pad.t+plotH*(1-(v-lo)/(hi-lo))}
+  ctx.strokeStyle=muted;ctx.strokeRect(pad.l,pad.t,plotW,plotH);
+  ctx.font='11px sans-serif';
+  ctx.strokeStyle=line;ctx.fillStyle=muted;ctx.textAlign='right';ctx.textBaseline='middle';
+  for(var i=0;i<=2;i++){
+    var v=hi-(hi-lo)*i/2,gy=py(v);
+    if(i>0&&i<2){ctx.beginPath();ctx.moveTo(pad.l,gy);ctx.lineTo(pad.l+plotW,gy);ctx.stroke()}
+    ctx.fillText(Math.round(v)+'°',pad.l-6,gy)
+  }
+  ctx.textBaseline='top';
+  for(var i=0;i<=2;i++){
+    var t=t0+span*i/2,gx=px(t);
+    if(i>0&&i<2){ctx.beginPath();ctx.moveTo(gx,pad.t);ctx.lineTo(gx,pad.t+plotH);ctx.stroke()}
+    ctx.textAlign=i==0?'left':(i==2?'right':'center');
+    ctx.fillText(fmtClock(t),gx,pad.t+plotH+6)
+  }
   if(d.target!=null){
     var ty=py(d.target);ctx.setLineDash([4,4]);ctx.strokeStyle=muted;ctx.beginPath();
-    ctx.moveTo(pad.l,ty);ctx.lineTo(W-pad.r,ty);ctx.stroke();ctx.setLineDash([])
+    ctx.moveTo(pad.l,ty);ctx.lineTo(pad.l+plotW,ty);ctx.stroke();ctx.setLineDash([])
   }
   function series(vals,color){
     ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();var started=false;
@@ -2828,10 +2897,7 @@ async function load(){
       var x=px(d.t[i]),y=py(v);if(!started){ctx.moveTo(x,y);started=true}else ctx.lineTo(x,y)}
     ctx.stroke()
   }
-  series(d.p,'#f90');series(d.g,'#0cc');
-  ctx.fillStyle=muted;ctx.textAlign='left';
-  ctx.fillText(new Date(Date.now()-(d.nowSec-t0)*1000).toLocaleTimeString(),pad.l,H-6);
-  ctx.textAlign='right';ctx.fillText('now',W-pad.r,H-6)
+  series(d.p,'#f90');series(d.g,'#0cc')
 }
 load();setInterval(load,15000);
 </script>)JS";

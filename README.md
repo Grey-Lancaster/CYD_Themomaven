@@ -50,16 +50,16 @@ pushed; the tag must match `FW_VERSION` in `src/main.cpp`.
 5. Tap the probe or grill temperature to see a graph of the last 8 hours (one sample a
    minute; resets on reboot), with axis labels for both temperature and clock time. The
    same graph is on the web page too, at `/graph` -- its clock labels use your browser's
-   own timezone, but the on-screen graph has no such thing and needs a UTC offset set on
+   own timezone, but the on-screen graph has no such thing and needs a time zone picked on
    the settings page (next section) to label its own clock axis correctly.
 
 ## Settings page
 
 `http://thermomaven.local` also has:
 - **Temperature graph** (`/graph`) -- the same probe/grill history as the on-screen one.
-- **Time zone**, as minutes offset from UTC -- only used to label the *device's own*
-  graph's clock axis (it has no timezone database, just a plain offset you set by hand;
-  the web page's graph instead uses your browser's own timezone automatically).
+- **Time zone**, a dropdown (4 US zones, plus UTC/UK/Central Europe/India/Japan) -- only
+  used to label the *device's own* graph's clock axis; daylight saving applies itself on
+  the right date. The web page's graph instead uses your browser's own timezone automatically.
 - **Rotate screen 180 degrees** and **Invert colours**, for whichever way the board ends
   up mounted / wired.
 - **Recalibrate touch**, if taps land in the wrong place.

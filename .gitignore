@@ -1,4 +1,5 @@
 .pio/
+.pio_gh/
 build.log
 *.bmp
 *.png

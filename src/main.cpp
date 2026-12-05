@@ -32,6 +32,7 @@
 #include <TFT_eSPI.h>
 #include <lvgl.h>
 #include <TouchWifiProvisioner.h>
+#include "favicon.h"
 #include <esp_heap_caps.h>
 #include <multi_heap.h>
 #include <mbedtls/platform.h>
@@ -39,7 +40,7 @@
 #include <vector>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.22"
+#define FW_VERSION "0.9.23"
 // Each board gets its own hostname so several can run on the network at once instead of
 // colliding over the same thermomaven.local name.
 #ifdef BOARD_FREENOVE4
@@ -91,8 +92,9 @@ struct Settings {
   int warnDeg = 25;            // probe shows amber within this many degrees below target
   // For the graph's clock labels only -- the board has no other use for local time (the
   // ThermoMaven API request signing that needs real time uses UTC straight from NTP).
-  // e.g. -300 for US Eastern Standard, -240 for Eastern Daylight.
-  int utcOffsetMin = 0;
+  // Index into TZ_OPTIONS below; a named zone (not a fixed minute offset) so DST applies
+  // itself on the right date instead of needing a manual flip twice a year.
+  int tzIndex = 4;              // default: UTC
   String haUrl = "http://homeassistant.local:8123";
   String haToken = "";
   String climateEntity = "climate.kitchen_thermomaven_g1_rmna_probe_1_control";
@@ -122,7 +124,7 @@ static void settingsLoad() {
   cfg.invertColors = prefs.getBool("inv", cfg.invertColors);
   cfg.lightTheme = prefs.getBool("light", cfg.lightTheme);
   cfg.warnDeg = prefs.getInt("warnDeg", cfg.warnDeg);
-  cfg.utcOffsetMin = prefs.getInt("utcOff", cfg.utcOffsetMin);
+  cfg.tzIndex = prefs.getInt("tzIdx", cfg.tzIndex);
   cfg.haUrl = prefs.getString("haUrl", cfg.haUrl);
   cfg.haToken = prefs.getString("haTok", cfg.haToken);
   cfg.climateEntity = prefs.getString("climEnt", cfg.climateEntity);
@@ -144,7 +146,7 @@ static void settingsSave() {
   prefs.putBool("inv", cfg.invertColors);
   prefs.putBool("light", cfg.lightTheme);
   prefs.putInt("warnDeg", cfg.warnDeg);
-  prefs.putInt("utcOff", cfg.utcOffsetMin);
+  prefs.putInt("tzIdx", cfg.tzIndex);
   prefs.putString("haUrl", cfg.haUrl);
   prefs.putString("haTok", cfg.haToken);
   prefs.putString("climEnt", cfg.climateEntity);
@@ -616,14 +618,38 @@ static const HistSample &histAt(int i) {
   return hist[(start + i) % HIST_CAP];
 }
 
+// Named zones, not fixed minute offsets -- a fixed offset needs a manual flip twice a year
+// and silently drifts an hour off from any clock (like the browser's) that applies DST on
+// its own, which is exactly the mismatch reported between the device graph and a screen
+// grab. POSIX TZ rule strings (set via setenv()+tzset(), applied in applyTimezone()) make
+// localtime_r() do the DST math itself, on the correct date, for the life of the firmware.
+struct TzOption { const char *label; const char *posix; };
+static const TzOption TZ_OPTIONS[] = {
+  {"US Eastern",     "EST5EDT,M3.2.0,M11.1.0"},
+  {"US Central",     "CST6CDT,M3.2.0,M11.1.0"},
+  {"US Mountain",    "MST7MDT,M3.2.0,M11.1.0"},
+  {"US Pacific",     "PST8PDT,M3.2.0,M11.1.0"},
+  {"UTC",            "UTC0"},
+  {"UK / Ireland",   "GMT0BST,M3.5.0/1,M10.5.0"},
+  {"Central Europe", "CET-1CEST,M3.5.0,M10.5.0/3"},
+  {"India",          "IST-5:30"},
+  {"Japan",          "JST-9"},
+};
+static const int TZ_OPTION_COUNT = sizeof(TZ_OPTIONS) / sizeof(TZ_OPTIONS[0]);
+
+static void applyTimezone() {
+  int i = constrain(cfg.tzIndex, 0, TZ_OPTION_COUNT - 1);
+  setenv("TZ", TZ_OPTIONS[i].posix, 1);
+  tzset();
+}
+
 // For the device's own graph axis -- the web page's graph instead sends the browser raw
 // epoch seconds and lets it localize with the viewer's own timezone, which needs none of
-// this. gmtime_r() on the offset UTC time (rather than touching the C library's actual TZ)
-// keeps this independent of whatever, if anything, the rest of the firmware ever sets it to.
+// this.
 static String clockLabel(uint32_t epochSec) {
-  time_t local = (time_t)epochSec + cfg.utcOffsetMin * 60L;
+  time_t t = (time_t)epochSec;
   struct tm tmv;
-  gmtime_r(&local, &tmv);
+  localtime_r(&t, &tmv);
   int h = tmv.tm_hour % 12;
   if (h == 0) h = 12;
   char buf[8];
@@ -2202,6 +2228,7 @@ static String htmlHead(const String &title) {
   // The page follows the screen's light/dark setting; its button switches both.
   html += String("<!doctype html><html") + (cfg.lightTheme ? " data-theme='light'" : "") +
           "><head><meta charset='utf-8'>"
+          "<link rel='icon' href='/favicon.ico'>"
           "<meta name='viewport' content='width=device-width,initial-scale=1'>"
           "<title>" + title + "</title><style>"
           ":root{--bg:#11151c;--fg:#e6e9ef;--muted:#9aa3b2;--panel:#1a2029;--line:#2c3440;--link:#2aa8ec}"
@@ -2333,9 +2360,13 @@ function autoCert(){
   html += "<div class='row'><input type='checkbox' name='inv' id='inv'" + String(cfg.invertColors ? " checked" : "") + "><label for='inv' style='margin:0'>Invert colours</label></div>";
   html += "<label>Probe turns amber within this many degrees below target (green further below, blinking red above target)</label>"
           "<input type='number' name='warnDeg' min='0' max='200' value='" + String(cfg.warnDeg) + "'>";
-  html += "<label>Time zone, as minutes offset from UTC (for the graph's clock labels only -- e.g. -300 for US "
-          "Eastern Standard, -240 Eastern Daylight, -480/-420 Pacific)</label>"
-          "<input type='number' name='utcOff' min='-1440' max='1440' value='" + String(cfg.utcOffsetMin) + "'>";
+  html += "<label>Time zone (for the graph's clock labels only; daylight saving applies itself)</label>"
+          "<select name='tz'>";
+  for (int i = 0; i < TZ_OPTION_COUNT; i++) {
+    html += "<option value='" + String(i) + "'" + (i == cfg.tzIndex ? " selected" : "") +
+            ">" + TZ_OPTIONS[i].label + "</option>";
+  }
+  html += "</select>";
   html += "<input type='submit' value='Save'></form>";
 
   html += "<form method='POST' action='/recalibrate' onsubmit=\"return confirm('Restart and recalibrate the touch screen now?')\">"
@@ -2383,7 +2414,7 @@ static void handleSettingsPost() {
   if (web.hasArg("tmCert") && web.arg("tmCert").length()) cfg.tmClientCert = web.arg("tmCert");
   if (web.hasArg("tmKey") && web.arg("tmKey").length()) cfg.tmClientKey = web.arg("tmKey");
   if (web.hasArg("warnDeg") && web.arg("warnDeg").length()) cfg.warnDeg = constrain(web.arg("warnDeg").toInt(), 0, 200);
-  if (web.hasArg("utcOff") && web.arg("utcOff").length()) cfg.utcOffsetMin = constrain(web.arg("utcOff").toInt(), -1440, 1440);
+  if (web.hasArg("tz") && web.arg("tz").length()) cfg.tzIndex = constrain(web.arg("tz").toInt(), 0, TZ_OPTION_COUNT - 1);
   // Only touch these when the real settings form was submitted (it carries this hidden
   // marker) -- an absent checkbox field is indistinguishable from an unchecked one, so a
   // one-off POST of just e.g. "mode=standalone" (as used for testing) would otherwise
@@ -2401,6 +2432,7 @@ static void handleSettingsPost() {
     xSemaphoreGive(tmMqttMutex);
   }
   settingsSave();
+  applyTimezone();
   applyRotation();
   applyInversion();
   if (!keypadOpen) drawCookScreen();
@@ -2804,6 +2836,10 @@ static void handleScreenBmp() {
   }
 }
 
+static void handleFavicon() {
+  web.send_P(200, "image/x-icon", (const char *)FAVICON_ICO, sizeof(FAVICON_ICO));
+}
+
 // Raw samples for the web graph (handleGraphPage below), same buffer the device's own
 // graph screen reads. Built by hand rather than with ArduinoJson -- up to 480 points,
 // three arrays -- to avoid sizing a JsonDocument for that.
@@ -2922,6 +2958,7 @@ static void startServices() {
   web.on("/debug/tmdevices", HTTP_GET, handleDebugTmDevices);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
   web.on("/share", HTTP_GET, handleShare);
+  web.on("/favicon.ico", HTTP_GET, handleFavicon);
   web.on("/history", HTTP_GET, handleHistory);
   web.on("/graph", HTTP_GET, handleGraphPage);
   ElegantOTA.begin(&web);
@@ -2980,6 +3017,7 @@ void setup() {
   prefs.end();
   tft.init();
   settingsLoad();
+  applyTimezone();
   applyRotation();
   applyInversion();
 #if defined(BOARD_CYD40) || defined(BOARD_FREENOVE4)

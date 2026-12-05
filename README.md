@@ -47,10 +47,13 @@ pushed; the tag must match `FW_VERSION` in `src/main.cpp`.
    - Optionally, the cooking-state sensor entity id, to show COOKING / RESTING / DONE
 4. Tap the target temperature box on the display to bring up a number pad and set a new
    target.
+5. Tap the probe or grill temperature to see a graph of the last 8 hours (one sample a
+   minute; resets on reboot). The same graph is on the web page too, at `/graph`.
 
 ## Settings page
 
 `http://thermomaven.local` also has:
+- **Temperature graph** (`/graph`) -- the same probe/grill history as the on-screen one.
 - **Rotate screen 180 degrees** and **Invert colours**, for whichever way the board ends
   up mounted / wired.
 - **Recalibrate touch**, if taps land in the wrong place.

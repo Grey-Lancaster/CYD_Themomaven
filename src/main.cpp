@@ -39,7 +39,7 @@
 #include <vector>
 #include <esp_rom_sys.h>
 
-#define FW_VERSION "0.9.19"
+#define FW_VERSION "0.9.20"
 // Each board gets its own hostname so several can run on the network at once instead of
 // colliding over the same thermomaven.local name.
 #ifdef BOARD_FREENOVE4
@@ -572,6 +572,36 @@ CookStatus cook;
 // FreeRTOS task on the other core so a slow/blocked HTTP request never freezes touch
 // handling on the main loop -- a tap landing mid-request used to just be dropped.
 static SemaphoreHandle_t stateMutex;
+
+// Rolling history of probe/grill/target temps, sampled once a minute, for the graph
+// opened by tapping either temperature (device screen and web page both read this same
+// buffer). 480 points = 8 hours, comfortably past the longest low-and-slow cooks
+// (brisket, pork shoulder) this is likely to see. RAM only -- a reboot loses it, same
+// as everything else in `cook`.
+struct HistSample { uint32_t sec; int16_t probe, grill, target; };  // sec = seconds since boot
+static const int HIST_CAP = 480;
+static HistSample hist[HIST_CAP];
+static int histHead = 0, histCount = 0;  // histHead = next write slot (circular)
+
+// Temperatures are stored in tenths of a degree, same as the wire format; INT16_MIN
+// (never a real reading) marks a gap, e.g. the probe docked or not set up yet.
+static int16_t histEnc(float v) { return isnan(v) ? INT16_MIN : (int16_t)lroundf(v * 10); }
+static float histDec(int16_t v) { return v == INT16_MIN ? NAN : v / 10.0f; }
+
+static void histSample() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  CookStatus snap = cook;
+  xSemaphoreGive(stateMutex);
+  hist[histHead] = {(uint32_t)(millis() / 1000), histEnc(snap.current), histEnc(snap.grill), histEnc(snap.target)};
+  histHead = (histHead + 1) % HIST_CAP;
+  if (histCount < HIST_CAP) histCount++;
+}
+
+// Oldest held sample at index 0, newest at histCount-1.
+static const HistSample &histAt(int i) {
+  int start = (histHead - histCount + HIST_CAP) % HIST_CAP;
+  return hist[(start + i) % HIST_CAP];
+}
 
 // Separate from stateMutex: guards tmMqtt/tmTlsClient themselves (not just the fields
 // above), since tmSetTarget() publishes from the UI/web thread while tmPoll() drives
@@ -1887,8 +1917,8 @@ static void drawCookScreen() {
   int colL = W / 4, colR = (3 * W) / 4;
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(C_LABEL, C_BG);
-  tft.drawString("PROBE", colL, y24, 2);
-  tft.drawString("GRILL", colR, y24, 2);
+  tft.drawString("PROBE (tap)", colL, y24, 2);
+  tft.drawString("GRILL (tap)", colR, y24, 2);
 
   tft.setTextColor(C_LABEL, C_BG);
   tft.drawString("TARGET (tap)", targetBox.x + targetBox.w / 2, targetBox.y - 10, 1);
@@ -1906,6 +1936,109 @@ static void drawCookScreen() {
   }
 
   updateCookValues(snap);
+}
+
+// Tap zones over the big PROBE/GRILL numbers -- same rects drawProbeTemp()/
+// drawGrillTemp() clear before redrawing them -- so tapping either number opens the
+// graph, the same way tapping the target box opens the keypad.
+#if defined(BOARD_CYD40) || defined(BOARD_FREENOVE4)
+static const Btn probeTapBox = {W / 4 - 90, 64 * H / 240 - 26, 180, 52};
+static const Btn grillTapBox = {3 * W / 4 - 90, 64 * H / 240 - 26, 180, 52};
+#else
+static const Btn probeTapBox = {W / 4 - 90, 67 - 26, 180, 52};
+static const Btn grillTapBox = {3 * W / 4 - 90, 67 - 26, 180, 52};
+#endif
+static const Btn graphBackBox = {4, 4, 70, 30};
+static bool graphOpen = false;
+
+// Full-screen line graph of probe/grill temperature history. Target has no history of
+// its own (the server only reports its current value), so it's drawn as a flat dashed
+// reference line instead of a third series.
+static void drawGraphScreen() {
+  tft.fillScreen(C_BG);
+  drawButtonEx(graphBackBox, "< Back", C_LABEL, C_PANEL, C_TEXT, 2);
+  tft.setTextDatum(TC_DATUM);
+  tft.setTextColor(C_TEXT, C_BG);
+  tft.drawString("Temperature history", W / 2, 10, 2);
+
+  int plotX = 36, plotY = 46, plotW = W - plotX - 10, plotH = H - plotY - 34;
+  auto noData = [&]() {
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(C_LABEL, C_BG);
+    tft.drawString("Not enough data yet", W / 2, plotY + plotH / 2, 2);
+  };
+  if (histCount < 2) { noData(); return; }
+
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  float target = cook.target;
+  xSemaphoreGive(stateMutex);
+
+  // Y scale spans whatever probe/grill/target values were actually seen, padded a bit
+  // so the line isn't drawn right on the frame.
+  float lo = 1e9f, hi = -1e9f;
+  bool any = false;
+  for (int i = 0; i < histCount; i++) {
+    const HistSample &s = histAt(i);
+    float p = histDec(s.probe), g = histDec(s.grill);
+    if (!isnan(p)) { lo = min(lo, p); hi = max(hi, p); any = true; }
+    if (!isnan(g)) { lo = min(lo, g); hi = max(hi, g); any = true; }
+  }
+  if (!isnan(target)) { lo = min(lo, target); hi = max(hi, target); any = true; }
+  if (!any) { noData(); return; }
+  if (hi - lo < 10) { float mid = (hi + lo) / 2; lo = mid - 5; hi = mid + 5; }  // flat run: give it headroom
+  float pad = (hi - lo) * 0.08f;
+  lo -= pad; hi += pad;
+
+  uint32_t oldestSec = histAt(0).sec, newestSec = histAt(histCount - 1).sec;
+  uint32_t span = max((uint32_t)1, newestSec - oldestSec);
+  auto px = [&](uint32_t sec) { return plotX + (int)((float)(sec - oldestSec) / span * plotW); };
+  auto py = [&](float v) { return plotY + plotH - (int)((v - lo) / (hi - lo) * plotH); };
+
+  tft.drawRect(plotX, plotY, plotW, plotH, C_LABEL);
+
+  if (!isnan(target)) {
+    int ty = py(target);
+    for (int dx = plotX; dx < plotX + plotW; dx += 8) tft.drawFastHLine(dx, ty, 4, C_LABEL);
+  }
+
+  auto drawSeries = [&](bool grill, uint16_t color) {
+    int lastX = -1, lastY = -1;
+    for (int i = 0; i < histCount; i++) {
+      const HistSample &s = histAt(i);
+      float v = histDec(grill ? s.grill : s.probe);
+      if (isnan(v)) { lastX = -1; continue; }  // gap -- don't draw a line across it
+      int x = px(s.sec), y = py(v);
+      if (lastX >= 0) tft.drawLine(lastX, lastY, x, y, color);
+      lastX = x; lastY = y;
+    }
+  };
+  drawSeries(false, TFT_ORANGE);
+  drawSeries(true, TFT_CYAN);
+
+  tft.setTextDatum(TL_DATUM);
+  tft.setTextColor(TFT_ORANGE, C_BG);
+  tft.drawString("PROBE", plotX, plotY + plotH + 8, 2);
+  tft.setTextColor(TFT_CYAN, C_BG);
+  tft.drawString("GRILL", plotX + 80, plotY + plotH + 8, 2);
+  tft.setTextDatum(TR_DATUM);
+  tft.setTextColor(C_LABEL, C_BG);
+  uint32_t spanMin = span / 60;
+  String spanLabel = spanMin < 60 ? (String(spanMin) + "m") : (String(spanMin / 60) + "h " + String(spanMin % 60) + "m");
+  tft.drawString("Last " + spanLabel, plotX + plotW, plotY + plotH + 8, 2);
+}
+
+static void openGraph() {
+  graphOpen = true;
+  drawGraphScreen();
+}
+
+static void closeGraph() {
+  graphOpen = false;
+  drawCookScreen();
+}
+
+static void handleGraphTap(int x, int y) {
+  if (hit(graphBackBox, x, y)) closeGraph();
 }
 
 static void drawKeypad() {
@@ -1968,6 +2101,7 @@ static void handleKeypadTap(int x, int y) {
 
 static void handleCookTap(int x, int y) {
   if (needsSetup()) return;  // setup prompt on screen, no target box
+  if (hit(probeTapBox, x, y) || hit(grillTapBox, x, y)) { openGraph(); return; }
   if (hit(targetBox, x, y)) openKeypad();
 }
 
@@ -2083,6 +2217,7 @@ static void handleRoot() {
   String eta = remainingLabel(snap.remainingSec);
   html += (eta.length() ? htmlEscape(eta) : String("Est. done: --")) + "<br>";
   html += "Firmware v" FW_VERSION "</div>";
+  html += "<p><a href='/graph'>Temperature graph</a></p>";
 
   html += "<form method='POST' action='/settings'><input type='hidden' name='formSave' value='1'>";
   html += "<label>Data source</label><select name='mode' id='mode' onchange=\"document.getElementById('haF').style.display="
@@ -2617,6 +2752,93 @@ static void handleScreenBmp() {
   }
 }
 
+// Raw samples for the web graph (handleGraphPage below), same buffer the device's own
+// graph screen reads. Built by hand rather than with ArduinoJson -- up to 480 points,
+// three arrays -- to avoid sizing a JsonDocument for that.
+static void handleHistory() {
+  xSemaphoreTake(stateMutex, portMAX_DELAY);
+  float target = cook.target;
+  xSemaphoreGive(stateMutex);
+  String out;
+  out.reserve(histCount * 24 + 64);
+  out += "{\"interval\":60,\"nowSec\":" + String((uint32_t)(millis() / 1000)) +
+         ",\"target\":" + (isnan(target) ? String("null") : String(target, 1));
+  out += ",\"t\":[";
+  for (int i = 0; i < histCount; i++) { if (i) out += ','; out += String(histAt(i).sec); }
+  out += "],\"p\":[";
+  for (int i = 0; i < histCount; i++) {
+    if (i) out += ',';
+    float v = histDec(histAt(i).probe);
+    out += isnan(v) ? String("null") : String(v, 1);
+  }
+  out += "],\"g\":[";
+  for (int i = 0; i < histCount; i++) {
+    if (i) out += ',';
+    float v = histDec(histAt(i).grill);
+    out += isnan(v) ? String("null") : String(v, 1);
+  }
+  out += "]}";
+  web.send(200, "application/json", out);
+}
+
+// The web page's own graph, drawn with a plain <canvas> (no CDN chart library -- this
+// has to work with no internet access, same reasoning as the rest of this page) that
+// re-fetches /history every 15s.
+static void handleGraphPage() {
+  String html;
+  html.reserve(3072);
+  html += htmlHead("ThermoMaven - graph");
+  html += "<h1>Temperature history</h1>";
+  html += "<div class='card' style='padding:10px 10px 4px'>"
+          "<canvas id='c' width='600' height='320' style='width:100%;height:auto;display:block'></canvas>"
+          "<div class='muted' style='margin:6px 0 2px;display:flex;gap:14px'>"
+          "<span style='color:#f90'>&#9644; Probe</span><span style='color:#0cc'>&#9644; Grill</span>"
+          "<span id='span'></span></div></div>";
+  html += "<p><a href='/'>Back</a></p>";
+  html += R"JS(<script>
+function fmtSpan(s){s=Math.round(s);var h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h?(h+'h '+m+'m'):(m+'m')}
+async function load(){
+  var r=await fetch('/history'),d=await r.json();
+  var cv=document.getElementById('c'),ctx=cv.getContext('2d'),W=cv.width,H=cv.height,pad={l:40,r:10,t:10,b:28};
+  ctx.clearRect(0,0,W,H);
+  var cs=getComputedStyle(document.documentElement);
+  var muted=cs.getPropertyValue('--muted').trim()||'#888';
+  var n=d.t.length;
+  document.getElementById('span').textContent=n?('Last '+fmtSpan(d.nowSec-d.t[0])):'';
+  if(n<2){ctx.fillStyle=muted;ctx.font='14px sans-serif';ctx.fillText('Not enough data yet',pad.l,H/2);return}
+  var lo=Infinity,hi=-Infinity;
+  d.p.concat(d.g).forEach(function(v){if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v)}});
+  if(d.target!=null){lo=Math.min(lo,d.target);hi=Math.max(hi,d.target)}
+  if(hi-lo<10){var m=(hi+lo)/2;lo=m-5;hi=m+5}
+  var pd=(hi-lo)*0.08;lo-=pd;hi+=pd;
+  var t0=d.t[0],span=Math.max(1,d.t[n-1]-t0);
+  function px(t){return pad.l+(t-t0)/span*(W-pad.l-pad.r)}
+  function py(v){return pad.t+(H-pad.t-pad.b)*(1-(v-lo)/(hi-lo))}
+  ctx.strokeStyle=muted;ctx.strokeRect(pad.l,pad.t,W-pad.l-pad.r,H-pad.t-pad.b);
+  ctx.fillStyle=muted;ctx.font='11px sans-serif';ctx.textAlign='right';
+  ctx.fillText(hi.toFixed(0)+'°',pad.l-4,pad.t+10);
+  ctx.fillText(lo.toFixed(0)+'°',pad.l-4,H-pad.b);
+  if(d.target!=null){
+    var ty=py(d.target);ctx.setLineDash([4,4]);ctx.strokeStyle=muted;ctx.beginPath();
+    ctx.moveTo(pad.l,ty);ctx.lineTo(W-pad.r,ty);ctx.stroke();ctx.setLineDash([])
+  }
+  function series(vals,color){
+    ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();var started=false;
+    for(var i=0;i<n;i++){var v=vals[i];if(v==null){started=false;continue}
+      var x=px(d.t[i]),y=py(v);if(!started){ctx.moveTo(x,y);started=true}else ctx.lineTo(x,y)}
+    ctx.stroke()
+  }
+  series(d.p,'#f90');series(d.g,'#0cc');
+  ctx.fillStyle=muted;ctx.textAlign='left';
+  ctx.fillText(new Date(Date.now()-(d.nowSec-t0)*1000).toLocaleTimeString(),pad.l,H-6);
+  ctx.textAlign='right';ctx.fillText('now',W-pad.r,H-6)
+}
+load();setInterval(load,15000);
+</script>)JS";
+  html += "</main></body></html>";
+  web.send(200, "text/html", html);
+}
+
 static void startServices() {
   if (MDNS.begin(HOSTNAME)) MDNS.addService("http", "tcp", 80);
   web.on("/", handleRoot);
@@ -2634,6 +2856,8 @@ static void startServices() {
   web.on("/debug/tmdevices", HTTP_GET, handleDebugTmDevices);
   web.on("/screen.bmp", HTTP_GET, handleScreenBmp);
   web.on("/share", HTTP_GET, handleShare);
+  web.on("/history", HTTP_GET, handleHistory);
+  web.on("/graph", HTTP_GET, handleGraphPage);
   ElegantOTA.begin(&web);
   ElegantOTA.onStart([]() { showMessage("Updating firmware", "Receiving over WiFi...", "Don't unplug the board."); });
   ElegantOTA.onEnd([](bool ok) {
@@ -2833,6 +3057,16 @@ void loop() {
     return;
   }
 
+  // One sample a minute into the history buffer the graph reads, on both the device
+  // screen and the web page. If the graph is open, redraw it now so a new point
+  // actually shows up without the user having to back out and tap back in.
+  static uint32_t lastHistSample = 0;
+  if (millis() - lastHistSample >= 60000) {
+    lastHistSample = millis();
+    histSample();
+    if (graphOpen) drawGraphScreen();
+  }
+
   // HA polling runs on its own core (haPollTask); here we just redraw when it has
   // actually written something new, plus a periodic forced redraw so the WiFi/HA dot's
   // "stale" state still updates. A full tft.fillScreen() every iteration would just
@@ -2840,7 +3074,7 @@ void loop() {
   static uint32_t lastDraw = 0;
   static CookStatus lastDrawn;
   static bool haveLastDrawn = false;
-  if (!keypadOpen && millis() - lastDraw > 300) {
+  if (!keypadOpen && !graphOpen && millis() - lastDraw > 300) {
     lastDraw = millis();
     xSemaphoreTake(stateMutex, portMAX_DELAY);
     CookStatus snap = cook;
@@ -2898,7 +3132,7 @@ void loop() {
   // Over target: blink the probe number, on/off every half second. Only the number's own
   // strip is repainted, and only when the phase flips.
   static uint32_t lastBlinkCheck = 0;
-  if (!keypadOpen && millis() - lastBlinkCheck >= 50) {
+  if (!keypadOpen && !graphOpen && millis() - lastBlinkCheck >= 50) {
     lastBlinkCheck = millis();
     static CookStatus snap;  // only the two temperatures are filled in or needed here
     xSemaphoreTake(stateMutex, portMAX_DELAY);
@@ -2928,6 +3162,7 @@ void loop() {
   int x, y;
   if (getTap(x, y)) {
     if (keypadOpen) handleKeypadTap(x, y);
+    else if (graphOpen) handleGraphTap(x, y);
     else handleCookTap(x, y);
   }
 }

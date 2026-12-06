@@ -1869,19 +1869,26 @@ static void drawGrillTemp(const CookStatus &s) {
   tft.drawString(tempStr(s.grill), colR, y64, 7);
 }
 
-// The base's "charging" label, either side of the target box -- hidden/shown depending
-// on baseBatteryStatus, so (unlike the fixed-text labels above it) it needs its own
-// explicit clear or a status change would leave stale text behind.
+// The ThermoMaven API has no explicit "probe is charging" field -- it just drops both
+// curTemperature and batteryValue from the report while the probe sits in the base (see
+// the comment on curTemperature's parsing above), so both going missing together is the
+// signal to use.
+static bool probeCharging(const CookStatus &s) { return isnan(s.probeBattery) && isnan(s.current); }
+
+// "charging" label, either side of the target box -- probe left (inferred above), base
+// right (reported directly as baseBatteryStatus). Hidden/shown depending on that state,
+// so (unlike the fixed-text labels above it) each side needs its own explicit clear or a
+// status change would leave stale text behind.
 static void drawChargingLabel(const CookStatus &s) {
   int bxL, bxR, byVal;
   battLayout(bxL, bxR, byVal);
   int y = targetBox.y + targetBox.h + 8;
+  tft.fillRect(bxL - 50, y - 9, 100, 18, C_BG);
   tft.fillRect(bxR - 50, y - 9, 100, 18, C_BG);
-  if (s.baseBatteryStatus == "charging") {
-    tft.setTextDatum(MC_DATUM);
-    tft.setTextColor(C_GOOD, C_BG);
-    tft.drawString("charging", bxR, y, 2);
-  }
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(C_GOOD, C_BG);
+  if (probeCharging(s)) tft.drawString("charging", bxL, y, 2);
+  if (s.baseBatteryStatus == "charging") tft.drawString("charging", bxR, y, 2);
 }
 
 // Cook-state banner + estimated-done line. Both vary in width (state name, or appearing/

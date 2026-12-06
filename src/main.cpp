@@ -1813,6 +1813,13 @@ static void drawBattValues(const CookStatus &s) {
   battLayout(bxL, bxR, byVal);
   auto pct = [](float v) { return isnan(v) ? String("--") : String((int)roundf(v)) + "%"; };
   auto pctColor = [](float v) { return isnan(v) ? C_LABEL : (battLow(v) ? (battBlinkOn ? C_BAD : C_BG) : (v <= 40 ? C_WARN : C_TEXT)); };
+  // drawString()'s own per-glyph background fill only covers the string it just drew --
+  // going from a wider string to a narrower one (e.g. "100%" to "--", as happens right
+  // when the probe is docked to charge and its battery % briefly stops being reported)
+  // leaves old glyphs behind outside the new, smaller bounding box. Clear the whole value
+  // area first, wide enough for the longest possible reading ("100%").
+  tft.fillRect(bxL - 55, byVal - 17, 110, 34, C_BG);
+  tft.fillRect(bxR - 55, byVal - 17, 110, 34, C_BG);
   tft.setTextDatum(MC_DATUM);
   tft.setTextColor(pctColor(s.probeBattery), C_BG);
   tft.drawString(pct(s.probeBattery), bxL, byVal, 4);
